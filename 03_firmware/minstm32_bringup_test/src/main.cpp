@@ -42,9 +42,9 @@ constexpr uint32_t PIN_WKUP      = PA0;  // 下拉，按下 HIGH
 
 // ===================== 2. 运行态数据模型 =====================
 enum UiPage : uint8_t {
-    PAGE_SYSMON   = 0, // 页面 1：Windows PC CPU/网络/内存 Top5 监控
-    PAGE_MEDIA    = 1, // 页面 2：Windows 音量与多媒体详情
-    PAGE_AQUARIUM = 2, // 页面 3：赛博鱼缸（KEY0 / 触屏喂食）
+    PAGE_AQUARIUM = 0, // 页面 1：赛博鱼缸（KEY0 / 触屏喂食）
+    PAGE_SYSMON   = 1, // 页面 2：Windows PC CPU/网络/内存 Top5 监控
+    PAGE_MEDIA    = 2, // 页面 3：Windows 音量与多媒体详情
     PAGE_CLOCK    = 3, // 页面 4：桌面四季 · 复古翻页时钟 + 实时天气
     PAGE_MARKETS  = 4, // 页面 5：全球金融行情看板（A50/QQQ/DJI/BTC/ETH/USDCNY）
     PAGE_ENV      = 5, // 页面 6：室内空气监测（SCD40 CO2 + 温湿度，独立于 PC 运行）
@@ -53,7 +53,7 @@ enum UiPage : uint8_t {
 };
 
 struct AppState {
-    UiPage      page          = PAGE_SYSMON;
+    UiPage      page          = PAGE_AQUARIUM;
     bool        online        = false;
     uint32_t    lastCommMs    = 0;
     uint8_t     themeIdx      = 0;
@@ -355,9 +355,9 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1U) % PAGE_COUNT), now);
             break;
 
-        case ir_nec::KEY_1: switchToPage(PAGE_SYSMON,   now); break;
-        case ir_nec::KEY_2: switchToPage(PAGE_MEDIA,    now); break;
-        case ir_nec::KEY_3: switchToPage(PAGE_AQUARIUM, now); break;
+        case ir_nec::KEY_1: switchToPage(PAGE_AQUARIUM, now); break;
+        case ir_nec::KEY_2: switchToPage(PAGE_SYSMON,   now); break;
+        case ir_nec::KEY_3: switchToPage(PAGE_MEDIA,    now); break;
         case ir_nec::KEY_4: switchToPage(PAGE_CLOCK,    now); break;
         case ir_nec::KEY_5: switchToPage(PAGE_MARKETS,  now); break;
         case ir_nec::KEY_6: switchToPage(PAGE_ENV,      now); break;
@@ -470,9 +470,9 @@ void setup() {
     pinMode(PIN_KEY1, INPUT_PULLUP);
     pinMode(PIN_WKUP, INPUT_PULLDOWN);
 
-    // 默认进入页面 1：Windows PC 实时系统监控
-    g_app.page = PAGE_SYSMON;
-    sysmonDrawStatic(false, g_app.themeIdx);
+    // 默认进入页面 1：赛博鱼缸
+    g_app.page = PAGE_AQUARIUM;
+    aquariumDrawStatic(false);
     mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
     g_app.uiDirtyStatic = false;
 }
@@ -533,8 +533,9 @@ void loop() {
         handleIrEvent(irEv, now);
     }
 
-    // 2. 在线超时检测（> 10s 无有效 PC 帧自动切 WAIT）
-    if (g_app.online && (now - g_app.lastCommMs > ps_proto::OFFLINE_MS)) {
+    // 2. 在线超时检测（> 10s 无有效 PC 帧自动切 WAIT；刷新 millis() 并防无符号下溢）
+    now = millis();
+    if (g_app.online && ((int32_t)(now - g_app.lastCommMs) > (int32_t)ps_proto::OFFLINE_MS)) {
         g_app.online = false;
         g_app.statsDirty = true;
         g_app.mediaDirty = true;

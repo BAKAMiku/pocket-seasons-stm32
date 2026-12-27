@@ -126,9 +126,9 @@ void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount) {
 
     const char* keyHint = "WK:NEXT IR:1-7";
     switch (pageIdx) {
-        case 0: keyHint = "WK:PG IR:1-7/DEL"; break;
-        case 1: keyHint = "K0/1:VOL WK:NEXT"; break;
-        case 2: keyHint = "K0/TAP:FED WK:PG"; break;
+        case 0: keyHint = "K0/TAP:FED WK:PG"; break;
+        case 1: keyHint = "WK:PG IR:1-7/DEL"; break;
+        case 2: keyHint = "K0/1:VOL WK:NEXT"; break;
         case 3: keyHint = "TAP/OK:THM WK:PG"; break;
         case 4: keyHint = "TAP/OK:1Y  WK:PG"; break;
         case 5: keyHint = "K0:CH K1:DIAG WK"; break;
