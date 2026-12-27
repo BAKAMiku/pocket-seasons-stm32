@@ -23,8 +23,11 @@ enum Cmd : uint8_t {
     CMD_WEATHER      = 0x08, // PC -> 设备（日期/星期/实时天气/温湿度/风速/城市）
     CMD_MARKETS      = 0x09, // PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
     CMD_MARKETS_1Y   = 0x0A, // PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
+    CMD_GET_DIAG     = 0x0B, // PC -> 设备（按需查询当前设备/红外诊断快照）
     CMD_DEV_EVENT    = 0x81, // 设备 -> PC
     CMD_DEV_INFO     = 0x82, // 设备 -> PC
+    CMD_IR_DIAG      = 0x84, // 设备 -> PC（红外接收状态与原始脉冲诊断，0x83 预留给环境数据）
+    CMD_IR_PULSES    = 0x85, // 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
 };
 
 // 设备上报事件类型（SSOT §7.2）

@@ -29,8 +29,11 @@ class Cmd(IntEnum):
     WEATHER = 0x08       # PC -> 设备（日期/星期/实时天气/温湿度/风速/城市）
     MARKETS = 0x09       # PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
     MARKETS_1Y = 0x0A    # PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
+    GET_DIAG = 0x0B      # PC -> 设备（按需查询当前设备/红外诊断快照）
     DEV_EVENT = 0x81     # 设备 -> PC
     DEV_INFO = 0x82      # 设备 -> PC
+    IR_DIAG = 0x84       # 设备 -> PC（红外接收状态与原始脉冲诊断，0x83 预留给环境数据）
+    IR_PULSES = 0x85     # 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
 
 
 class DevEventType(IntEnum):
@@ -63,6 +66,75 @@ class DevInfo:
 class DevEvent:
     event_type: int
     mode: int
+
+
+IR_ERROR_NAMES = {
+    0: "NONE",
+    1: "GLITCH",
+    2: "LEADER",
+    3: "PULSE",
+    4: "CHKSUM",
+    5: "REPEAT",
+}
+
+IR_KEY_NAMES = {
+    0: "NONE",
+    1: "POWER",
+    2: "UP",
+    3: "ALIENTEK",
+    4: "LEFT",
+    5: "PLAY/OK",
+    6: "RIGHT",
+    7: "VOL-",
+    8: "DOWN",
+    9: "VOL+",
+    10: "KEY 1",
+    11: "KEY 2",
+    12: "KEY 3",
+    13: "KEY 4",
+    14: "KEY 5",
+    15: "KEY 6",
+    16: "KEY 7",
+    17: "KEY 8",
+    18: "KEY 9",
+    19: "KEY 0",
+    20: "DELETE",
+    21: "BACK",
+    22: "UNKNOWN",
+}
+
+
+@dataclass
+class IrDiag:
+    page: int
+    pin_high: bool
+    last_error: int
+    last_bits: int
+    edge_count: int
+    glitch_count: int
+    frame_count: int
+    repeat_count: int
+    error_count: int
+    last_raw_bits: int
+    last_leader_low_us: int
+    last_leader_hi_us: int
+    last_low_us: int
+    last_high_us: int
+    last_addr: int
+    last_cmd: int
+    last_key: int
+    is_repeat: bool
+    has_event: bool
+    last_edge_age_ms: int
+    last_err_age_ms: int
+
+    @property
+    def error_name(self) -> str:
+        return IR_ERROR_NAMES.get(self.last_error, f"ERR({self.last_error})")
+
+    @property
+    def key_name(self) -> str:
+        return IR_KEY_NAMES.get(self.last_key, f"KEY({self.last_key})")
 
 
 def crc16_ccitt_false(data: bytes) -> int:
@@ -267,6 +339,80 @@ def parse_dev_event(payload: bytes) -> Optional[DevEvent]:
     if len(payload) < 2:
         return None
     return DevEvent(payload[0], payload[1])
+
+
+def build_get_diag(seq: int, topic: int = 0) -> bytes:
+    """请求设备上报诊断快照（topic=0 默认返回 IR_DIAG = 0x84）。"""
+    return encode_frame(Cmd.GET_DIAG, seq, bytes([int(topic) & 0xFF]))
+
+
+def parse_ir_pulses(payload: bytes) -> List[tuple[bool, int]]:
+    """解析 CMD_IR_PULSES (0x85)：返回 [(is_low, duration_us), ...]。"""
+    if len(payload) < 1:
+        return []
+    cnt = payload[0]
+    out: List[tuple[bool, int]] = []
+    for i in range(cnt):
+        off = 1 + i * 2
+        if off + 2 > len(payload):
+            break
+        raw = struct.unpack_from("<H", payload, off)[0]
+        is_low = bool(raw & 0x8000)
+        dur_us = raw & 0x7FFF
+        out.append((is_low, dur_us))
+    return out
+
+
+def parse_ir_diag(payload: bytes) -> Optional[IrDiag]:
+    """解析 CMD_IR_DIAG (0x84) 50B 小端诊断快照。"""
+    if len(payload) < 50:
+        return None
+    (
+        page,
+        pin_high,
+        last_error,
+        last_bits,
+        edge_count,
+        glitch_count,
+        frame_count,
+        repeat_count,
+        error_count,
+        last_raw_bits,
+        last_leader_low_us,
+        last_leader_hi_us,
+        last_low_us,
+        last_high_us,
+        last_addr,
+        last_cmd,
+        last_key,
+        is_repeat,
+        has_event,
+        last_edge_age_ms,
+        last_err_age_ms,
+    ) = struct.unpack("<BBBBIIIIIIHHHHHBBBBII", payload[:50])
+    return IrDiag(
+        page=page,
+        pin_high=bool(pin_high),
+        last_error=last_error,
+        last_bits=last_bits,
+        edge_count=edge_count,
+        glitch_count=glitch_count,
+        frame_count=frame_count,
+        repeat_count=repeat_count,
+        error_count=error_count,
+        last_raw_bits=last_raw_bits,
+        last_leader_low_us=last_leader_low_us,
+        last_leader_hi_us=last_leader_hi_us,
+        last_low_us=last_low_us,
+        last_high_us=last_high_us,
+        last_addr=last_addr,
+        last_cmd=last_cmd,
+        last_key=last_key,
+        is_repeat=bool(is_repeat),
+        has_event=bool(has_event),
+        last_edge_age_ms=last_edge_age_ms,
+        last_err_age_ms=last_err_age_ms,
+    )
 
 
 class FrameParser:

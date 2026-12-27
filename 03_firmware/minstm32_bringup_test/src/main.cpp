@@ -90,6 +90,50 @@ static inline uint16_t rdU16LE(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+static inline void wrU16LE(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void wrU32LE(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void sendIrDiag(Stream& port) {
+    ir_nec::IrStats st = irReceiverStats();
+    ir_nec::IrEvent ev = {};
+    bool hasEv = irTestGetLastEvent(ev);
+    uint32_t nowMs = millis();
+
+    uint8_t buf[50];
+    buf[0] = static_cast<uint8_t>(g_app.page);
+    buf[1] = irReceiverPinLevel() ? 1u : 0u;
+    buf[2] = static_cast<uint8_t>(st.lastError);
+    buf[3] = st.lastBits;
+    wrU32LE(&buf[4],  st.edgeCount);
+    wrU32LE(&buf[8],  st.glitchCount);
+    wrU32LE(&buf[12], st.frameCount);
+    wrU32LE(&buf[16], st.repeatCount);
+    wrU32LE(&buf[20], st.errorCount);
+    wrU32LE(&buf[24], st.lastRawBits);
+    wrU16LE(&buf[28], st.lastLeaderLow);
+    wrU16LE(&buf[30], st.lastLeaderHi);
+    wrU16LE(&buf[32], st.lastLowUs);
+    wrU16LE(&buf[34], st.lastHighUs);
+    wrU16LE(&buf[36], hasEv ? ev.addr : 0u);
+    buf[38] = hasEv ? ev.cmd : 0u;
+    buf[39] = hasEv ? static_cast<uint8_t>(ev.key) : 0u;
+    buf[40] = (hasEv && ev.isRepeat) ? 1u : 0u;
+    buf[41] = hasEv ? 1u : 0u;
+    wrU32LE(&buf[42], (st.edgeCount > 0) ? (uint32_t)(nowMs - st.lastEdgeMs) : 0xFFFFFFFFUL);
+    wrU32LE(&buf[46], (st.errorCount > 0) ? (uint32_t)(nowMs - st.lastErrMs) : 0xFFFFFFFFUL);
+
+    ps_proto::sendFrame(port, ps_proto::CMD_IR_DIAG, g_txSeq++, buf, sizeof(buf));
+}
+
 static inline uint32_t rdU32LE(const uint8_t* p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -109,6 +153,17 @@ static void copyField(char* dst, size_t dstCap, const uint8_t* src, uint16_t& of
 }
 
 // ===================== 3. 协议帧处理 =====================
+static void sendIrPulses(Stream& port) {
+    uint16_t pulses[96];
+    uint8_t cnt = irReceiverCopyPulses(pulses, 96);
+    uint8_t buf[1 + 96 * 2];
+    buf[0] = cnt;
+    for (uint8_t i = 0; i < cnt; i++) {
+        wrU16LE(&buf[1 + i * 2], pulses[i]);
+    }
+    ps_proto::sendFrame(port, ps_proto::CMD_IR_PULSES, g_txSeq++, buf, (uint16_t)(1 + cnt * 2));
+}
+
 static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
     g_activePort = &srcPort;
     uint32_t now = millis();
@@ -256,6 +311,14 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
         case ps_proto::CMD_DISPLAY_CTRL:
             if (f.len >= 1) {
                 lcdSetBacklight(f.payload[0] > 0);
+            }
+            break;
+
+        case ps_proto::CMD_GET_DIAG:
+            if (f.len >= 1 && f.payload[0] == 2) {
+                sendIrPulses(srcPort);
+            } else {
+                sendIrDiag(srcPort);
             }
             break;
 
@@ -794,7 +857,7 @@ void loop() {
             lastIrUiTickMs = 0;
             didWork = true;
         }
-        if (g_app.irDirty || (now - lastIrUiTickMs >= 250UL)) {
+        if (g_app.irDirty || (now - lastIrUiTickMs >= 80UL)) {
             lastIrUiTickMs = now;
             irTestUpdate(irReceiverStats(), irReceiverPinLevel(), g_app.online, now);
             g_app.irDirty = false;

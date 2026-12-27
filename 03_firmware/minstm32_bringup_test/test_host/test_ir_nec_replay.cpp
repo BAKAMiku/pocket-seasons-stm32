@@ -185,15 +185,66 @@ static void testGlitchRejectionAndRepeatThrottle() {
     EXPECT_TRUE(!throttle.shouldTrigger(e2, false, 150));
 }
 
+static void testBatteryAndErrorDiagnostics() {
+    NecDecoder dec;
+    IrEvent ev{};
+
+    // 1. 引导码后跟极短尖峰 -> 单独计入 glitchCount，错误原因为 ERR_GLITCH
+    EXPECT_TRUE(!dec.feedPulse(true, 9000, 100, ev));
+    EXPECT_TRUE(!dec.feedPulse(false, 80, 100, ev));
+    EXPECT_EQ(dec.stats().glitchCount, 1);
+    EXPECT_EQ(dec.stats().edgeCount, 1);
+    EXPECT_EQ(dec.stats().lastError, ERR_GLITCH);
+    EXPECT_EQ(dec.stats().lastErrMs, 100);
+    EXPECT_TRUE(strcmp(errorName(ERR_GLITCH), "GLITCH") == 0);
+
+    // 2. 错误引导码高电平 -> ERR_LEADER
+    dec.onIdleGap();
+    EXPECT_TRUE(!dec.feedPulse(true, 9000, 200, ev));
+    EXPECT_TRUE(!dec.feedPulse(false, 3100, 200, ev));
+    EXPECT_EQ(dec.stats().lastError, ERR_LEADER);
+    EXPECT_EQ(dec.stats().lastErrMs, 200);
+    EXPECT_TRUE(strcmp(errorName(ERR_LEADER), "LEADER") == 0);
+
+    // 3. 数据位脉宽畸变（模拟电池电量不足）-> ERR_PULSE 且记录已收位数
+    dec.onIdleGap();
+    EXPECT_TRUE(!dec.feedPulse(true, 9000, 300, ev));
+    EXPECT_TRUE(!dec.feedPulse(false, 4500, 300, ev));
+    EXPECT_TRUE(!dec.feedPulse(true, 560, 300, ev));
+    EXPECT_TRUE(!dec.feedPulse(false, 560, 300, ev));  // bit 0 OK
+    EXPECT_TRUE(!dec.feedPulse(true, 560, 300, ev));
+    EXPECT_TRUE(!dec.feedPulse(false, 2900, 300, ev)); // bit 1 太长 -> ERR_PULSE
+    EXPECT_EQ(dec.stats().lastError, ERR_PULSE);
+    EXPECT_EQ(dec.stats().lastBits, 1);
+    EXPECT_EQ(dec.stats().lastLowUs, 560);
+    EXPECT_EQ(dec.stats().lastHighUs, 2900);
+
+    // 4. 校验失败 -> ERR_CHKSUM 且保留 32 位原始数据
+    dec.onIdleGap();
+    EXPECT_TRUE(!feedNecFrame(dec, 0x00, 0xFF, 0x45, 0x45, 400, ev));
+    EXPECT_EQ(dec.stats().lastError, ERR_CHKSUM);
+    EXPECT_EQ(dec.stats().lastBits, 32);
+    EXPECT_EQ(dec.stats().lastRawBits, 0x4545FF00UL);
+    EXPECT_TRUE(strcmp(errorName(ERR_CHKSUM), "CHKSUM") == 0);
+
+    // 5. 随后收到正常帧 -> ERR_NONE，lastFrameMs 与 lastEdgeMs 更新
+    dec.onIdleGap();
+    EXPECT_TRUE(feedNecFrame(dec, 0x00, 0xFF, 0x45, (uint8_t)~0x45, 600, ev));
+    EXPECT_EQ(dec.stats().lastError, ERR_NONE);
+    EXPECT_EQ(dec.stats().lastFrameMs, 600);
+    EXPECT_EQ(dec.stats().lastEdgeMs, 600);
+}
+
 int main() {
     testAlientekKeyMapping();
     testStandardNecAndJitter();
     testExtendedNecAndBadCmdInvRejected();
     testRepeatWindowAndOrphanRejection();
     testGlitchRejectionAndRepeatThrottle();
+    testBatteryAndErrorDiagnostics();
 
     if (g_failures == 0) {
-        printf("[PASS] test_ir_nec_replay: all 5 test suites passed!\n");
+        printf("[PASS] test_ir_nec_replay: all 6 test suites passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] test_ir_nec_replay: %d failure(s)\n", g_failures);

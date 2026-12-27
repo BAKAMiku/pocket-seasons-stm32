@@ -90,6 +90,18 @@ const char* keyName(IrKey key) {
     }
 }
 
+const char* errorName(IrError err) {
+    switch (err) {
+        case ERR_NONE:   return "NONE";
+        case ERR_GLITCH: return "GLITCH";
+        case ERR_LEADER: return "LEADER";
+        case ERR_PULSE:  return "PULSE";
+        case ERR_CHKSUM: return "CHKSUM";
+        case ERR_REPEAT: return "REPEAT";
+        default:         return "ERR";
+    }
+}
+
 void NecDecoder::reset() {
     state_          = ST_IDLE;
     rawBits_        = 0;
@@ -104,11 +116,20 @@ void NecDecoder::reset() {
 
 void NecDecoder::resetStats() {
     stats_.edgeCount     = 0;
+    stats_.glitchCount   = 0;
     stats_.frameCount    = 0;
     stats_.repeatCount   = 0;
     stats_.errorCount    = 0;
+    stats_.lastEdgeMs    = 0;
+    stats_.lastFrameMs   = 0;
+    stats_.lastErrMs     = 0;
+    stats_.lastRawBits   = 0;
     stats_.lastLeaderLow = 0;
     stats_.lastLeaderHi  = 0;
+    stats_.lastLowUs     = 0;
+    stats_.lastHighUs    = 0;
+    stats_.lastBits      = 0;
+    stats_.lastError     = ERR_NONE;
 }
 
 void NecDecoder::onIdleGap() {
@@ -117,22 +138,33 @@ void NecDecoder::onIdleGap() {
 }
 
 bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEvent& outEvent) {
-    stats_.edgeCount++;
-
-    // 滤除极短尖峰毛刺
+    // 滤除极短尖峰毛刺（单独计数，不与真实红外脉冲混淆）
     if (durationUs < GLITCH_MIN_US) {
+        stats_.glitchCount++;
         if (state_ != ST_IDLE) {
             stats_.errorCount++;
+            stats_.lastError = ERR_GLITCH;
+            stats_.lastErrMs = nowMs;
+            stats_.lastBits  = bitIdx_;
+            stats_.lastRawBits = rawBits_;
             state_ = ST_IDLE;
         }
         return false;
     }
 
-    // 超长高电平视为帧间空闲间隔，复位状态机
+    // 超长高电平视为帧间空闲间隔，复位状态机（不刷新 lastHighUs 以保留有效脉宽读数）
     if (!isLow && durationUs >= IDLE_HIGH_MIN_US) {
         state_ = ST_IDLE;
         bitIdx_ = 0;
         return false;
+    }
+
+    stats_.edgeCount++;
+    stats_.lastEdgeMs = nowMs;
+    if (isLow) {
+        stats_.lastLowUs = durationUs;
+    } else {
+        stats_.lastHighUs = durationUs;
     }
 
     switch (state_) {
@@ -158,6 +190,9 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 }
             }
             stats_.errorCount++;
+            stats_.lastError = ERR_LEADER;
+            stats_.lastErrMs = nowMs;
+            stats_.lastBits  = 0;
             state_ = ST_IDLE;
             return false;
 
@@ -168,6 +203,7 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                     lastFrameMs_ = nowMs;
                     curRepeatCount_++;
                     stats_.repeatCount++;
+                    stats_.lastFrameMs = nowMs;
                     outEvent.addr        = lastAddr_;
                     outEvent.cmd         = lastCmd_;
                     outEvent.atkCode     = bitReverse8(lastCmd_);
@@ -179,6 +215,8 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 }
             } else {
                 stats_.errorCount++;
+                stats_.lastError = ERR_REPEAT;
+                stats_.lastErrMs = nowMs;
             }
             return false;
 
@@ -188,6 +226,10 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 return false;
             }
             stats_.errorCount++;
+            stats_.lastError   = ERR_PULSE;
+            stats_.lastErrMs   = nowMs;
+            stats_.lastBits    = bitIdx_;
+            stats_.lastRawBits = rawBits_;
             state_ = ST_IDLE;
             return false;
 
@@ -199,6 +241,10 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                     rawBits_ |= (1UL << bitIdx_);
                 } else {
                     stats_.errorCount++;
+                    stats_.lastError   = ERR_PULSE;
+                    stats_.lastErrMs   = nowMs;
+                    stats_.lastBits    = bitIdx_;
+                    stats_.lastRawBits = rawBits_;
                     state_ = ST_IDLE;
                     return false;
                 }
@@ -212,6 +258,10 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 return false;
             }
             stats_.errorCount++;
+            stats_.lastError   = ERR_PULSE;
+            stats_.lastErrMs   = nowMs;
+            stats_.lastBits    = bitIdx_;
+            stats_.lastRawBits = rawBits_;
             state_ = ST_IDLE;
             return false;
 
@@ -219,6 +269,10 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
             state_ = ST_IDLE;
             if (!isLow || !inRange(durationUs, BIT_LOW_MIN_US, BIT_LOW_MAX_US)) {
                 stats_.errorCount++;
+                stats_.lastError   = ERR_PULSE;
+                stats_.lastErrMs   = nowMs;
+                stats_.lastBits    = 32;
+                stats_.lastRawBits = rawBits_;
                 return false;
             }
 
@@ -228,9 +282,14 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 uint8_t cmd     = (uint8_t)((rawBits_ >> 16) & 0xFFu);
                 uint8_t cmdInv  = (uint8_t)((rawBits_ >> 24) & 0xFFu);
 
+                stats_.lastRawBits = rawBits_;
+                stats_.lastBits    = 32;
+
                 // NEC 必须满足命令反码校验（允许 16-bit 扩展地址遥控器）
                 if ((uint8_t)(cmd ^ cmdInv) != 0xFFu) {
                     stats_.errorCount++;
+                    stats_.lastError = ERR_CHKSUM;
+                    stats_.lastErrMs = nowMs;
                     return false;
                 }
 
@@ -241,6 +300,8 @@ bool NecDecoder::feedPulse(bool isLow, uint16_t durationUs, uint32_t nowMs, IrEv
                 curRepeatCount_ = 0;
                 lastFrameMs_    = nowMs;
                 stats_.frameCount++;
+                stats_.lastFrameMs = nowMs;
+                stats_.lastError   = ERR_NONE;
 
                 outEvent.addr        = fullAddr;
                 outEvent.cmd         = cmd;

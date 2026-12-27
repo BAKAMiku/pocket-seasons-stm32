@@ -7,13 +7,19 @@ namespace {
 
 constexpr uint8_t  IR_TIM_CH      = 2;  // PA1 = TIM5_CH2
 constexpr uint8_t  EVENT_RING_CAP = 8;  // 2 的幂
+constexpr uint8_t  PULSE_LOG_CAP  = 96; // 调试抓包环形缓冲（192B RAM）
 
 static HardwareTimer*     s_timer         = nullptr;
 static ir_nec::NecDecoder s_decoder;
 
-static volatile uint16_t  s_lastCap       = 0;
+static volatile uint32_t  s_lastTimeUs    = 0;
 static volatile bool      s_hasLastCap    = false;
-static volatile uint8_t   s_overflows     = 0;
+static volatile uint32_t  s_ovfCount      = 0;
+static volatile uint8_t   s_idleOvfs      = 0;
+
+static volatile uint16_t  s_pulseLog[PULSE_LOG_CAP];
+static volatile uint8_t   s_pulseHead     = 0;
+static volatile uint8_t   s_pulseCount    = 0;
 
 static ir_nec::IrEvent    s_ring[EVENT_RING_CAP];
 static volatile uint8_t   s_ringHead      = 0;
@@ -26,22 +32,41 @@ static void onIrCapture() {
     // 翻转下一次捕获极性（STM32F1 不支持硬件双沿输入捕获，必须在 ISR 内翻转 CC2P）
     TIM5->CCER ^= TIM_CCER_CC2P;
 
-    uint8_t ovf = s_overflows;
-    s_overflows = 0;
+    // 合成 32 位 1us 时间戳，彻底消除 16 位定时器在 65.535ms 处的跨溢出截断（NEC 单帧长约 67.5ms）
+    uint32_t ovf = s_ovfCount;
+    if (((TIM5->SR & TIM_SR_UIF) != 0U) && (cap < 0x8000U)) {
+        ovf++;
+    }
+    uint32_t nowUs = (ovf << 16) | cap;
+    s_idleOvfs = 0;
 
-    if (!s_hasLastCap || ovf > 0) {
-        // 长时间静默后的首个边沿：记录起点，通知状态机复位
+    if (!s_hasLastCap) {
         s_decoder.onIdleGap();
-        s_lastCap    = cap;
+        s_lastTimeUs = nowUs;
         s_hasLastCap = true;
         return;
     }
 
-    uint16_t dtUs = (uint16_t)(cap - s_lastCap);
-    s_lastCap = cap;
+    uint32_t dt32 = (uint32_t)(nowUs - s_lastTimeUs);
+    s_lastTimeUs  = nowUs;
+
+    if (dt32 > 60000UL) {
+        // 超过 60ms 的长静默间隔：通知状态机复位，并把本次沿当作新帧起点
+        s_decoder.onIdleGap();
+        return;
+    }
+
+    uint16_t dtUs = (uint16_t)dt32;
 
     // 刚刚结束的电平：上升沿结束 LOW 脉冲，下降沿结束 HIGH 脉冲
     bool pulseWasLow = !wasFalling;
+    // 记录原始脉冲用于 Python 抓包分析（bit15=isLow, bits14..0=durationUs）
+    uint16_t packed = (dtUs > 32767U) ? 32767U : dtUs;
+    if (pulseWasLow) packed |= 0x8000U;
+    s_pulseLog[s_pulseHead] = packed;
+    s_pulseHead = (uint8_t)((s_pulseHead + 1U) % PULSE_LOG_CAP);
+    if (s_pulseCount < PULSE_LOG_CAP) s_pulseCount++;
+
     ir_nec::IrEvent ev;
     if (s_decoder.feedPulse(pulseWasLow, dtUs, millis(), ev)) {
         uint8_t nextHead = (uint8_t)((s_ringHead + 1U) & (EVENT_RING_CAP - 1U));
@@ -53,10 +78,11 @@ static void onIrCapture() {
 }
 
 static void onIrOverflow() {
-    if (s_overflows < 4) {
-        s_overflows++;
+    s_ovfCount++;
+    if (s_idleOvfs < 4) {
+        s_idleOvfs++;
     }
-    if (s_overflows >= 2) {
+    if (s_idleOvfs >= 2) {
         // 连续静默 > 130ms，复位状态机并确保重新等待下降沿（防干扰导致极性失步）
         s_decoder.onIdleGap();
         s_hasLastCap = false;
@@ -71,7 +97,9 @@ static void onIrOverflow() {
 void irReceiverInit() {
     s_decoder.reset();
     s_hasLastCap = false;
-    s_overflows  = 0;
+    s_lastTimeUs = 0;
+    s_ovfCount   = 0;
+    s_idleOvfs   = 0;
     s_ringHead   = 0;
     s_ringTail   = 0;
 
@@ -127,5 +155,19 @@ bool irReceiverPinLevel() {
 void irReceiverResetStats() {
     noInterrupts();
     s_decoder.resetStats();
+    s_pulseHead  = 0;
+    s_pulseCount = 0;
     interrupts();
+}
+
+uint8_t irReceiverCopyPulses(uint16_t* outBuf, uint8_t maxCount) {
+    if (!outBuf || maxCount == 0) return 0;
+    noInterrupts();
+    uint8_t cnt = (s_pulseCount < maxCount) ? s_pulseCount : maxCount;
+    uint8_t start = (uint8_t)((s_pulseHead + PULSE_LOG_CAP - cnt) % PULSE_LOG_CAP);
+    for (uint8_t i = 0; i < cnt; i++) {
+        outBuf[i] = s_pulseLog[(start + i) % PULSE_LOG_CAP];
+    }
+    interrupts();
+    return cnt;
 }
