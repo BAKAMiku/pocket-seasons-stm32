@@ -27,10 +27,11 @@
 - **插电 · 电脑离线**：本地空气页与鱼缸持续工作，电脑数据自动标记离线，CO₂ / 温湿度 / PM 照常采样更新。
 - **拔线移动**：内置电池与电源路径管理保障切换不断电不重启；熄屏休眠并暂停 PM 风扇，CO₂ 与温湿度继续更新，点亮即可查看。
 
-### 当前源码实况（`FW v2.8.0`，已烧录实机验证）
-- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **6 页 UI**（含第 6 页室内空气监测 `PAGE_ENV = 5`，完全独立于 PC 后台采集）、电阻触摸（喂鱼/切时钟主题）、底部 16 px MCU 资源条、USB/USART1 双通道二进制协议解析，以及 `env_core` + P5 软件 I²C + SCD40 非阻塞驱动（空板实测 `0x50(EEP):ACK`，PC 回放测试 7/7 通过）。
-- **实测静态资源**：Flash `67,764 B / 256 KiB`（`25.8%`），静态 RAM `26,820 B / 48 KiB`（`54.6%`，剩余 `22,332 B` 供栈、堆与串口缓冲；继续坚持局部重绘与分带缓冲）。
-- **PC 伴侣端**：`04_pc_companion/pc_monitor.py`（配合 `data_feeds.py`、`protocol.py`），1 Hz 推送系统指标/Top5 进程（已过滤 `svchost`）、按变化推送媒体与音量、定时拉取天气与金融行情，并响应 `0x81` 按键反向调音。
+### 当前源码实况（`FW v2.9.0`，已烧录实机验证）
+- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **7 页 UI**（新增第 6 页室内空气监测 `PAGE_ENV = 5` 与第 7 页红外遥控测试页 `PAGE_IR = 6`）、电阻触摸（喂鱼/切时钟主题/P5 切换 `1D/1Y` 年线）、板载 NEC 红外遥控（`PA1 / TIM5_CH2` + `DS0` 红灯 25 ms 接收指示）、重构底部 16 px MCU 资源条（键位指导 + 右下角 `P1/7..P7/7` 分页标识）、USB/USART1 双通道二进制协议解析（`SERIAL_RX_BUFFER_SIZE=512`），以及 `env_core` + P5 软件 I²C + SCD40 非阻塞驱动（空板实测 `0x50(EEP):ACK`，PC 回放测试通过）。
+- **实测静态资源**：Flash `77,820 B / 256 KiB`（`29.7%`），静态 RAM `29,680 B / 48 KiB`（`60.4%`，剩余 `19,472 B` 供栈与堆）。
+- **PC 伴侣端**：`04_pc_companion/pc_monitor.py`（配合 `data_feeds.py`、`protocol.py`），1 Hz 推送系统指标（Top5 进程与主频 4 s 缓存，稳态整机 CPU `~0.12%`）、按变化推送媒体与音量、定时拉取天气与 6 标的日内/近 1 年年线行情（`A50` 年线走新浪 `CHA50CFD` 日 K，失败 60 s 快速重试）、响应 `0x81` 控音及 `0x82 DEV_INFO` 重启即时补推。
+- **Git / GitHub 版本管理**：已初始化本地仓库并关联 `origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`（分支 `main` 追踪 `origin/main`，SSH Ed25519 认证已通过）；[.gitignore](file:///e:/TMP/下载/学习/PCB/.gitignore) 排除 `_archive_esp32_pcb/`、`00_specs/minstm32_refs/`、`.pio/` 与构建产物，纳入 `output/pdf/` 及全部核心文档与源码；安全扫描无凭证泄露。
 
 ---
 
@@ -68,7 +69,7 @@ e:\TMP\下载\学习\PCB\
 
 | 阶段 | 目标 | 当前状态 | 关键出口标准 |
 | :---: | :--- | :---: | :--- |
-| **基线** | 现有固件 + PC 有线伴侣 | ✅ 已实机验证 | 实机 `0x82` 确认 `FW v2.8.0` (`320×240`)，空板 `P5` 扫到 `0x50(EEP):ACK`；裸板功耗待 ZT102A 到货补测 |
+| **基线** | 现有固件 + PC 有线伴侣 | ✅ 已实机验证 | 实机 `0x82` 确认 `FW v2.9.0` (`320×240`)，7 页 UI（含红外遥控与 P5 年线）+ GitHub 仓库已同步；裸板功耗待 ZT102A 到货补测 |
 | **阶段 1** | **CO₂ + 温湿度（SCD40）** | 🟡 软件就绪/待硬件到货 | 已完成 `env_core`、P5 软 I²C、SCD40 驱动、`PAGE_ENV=5` 与 7/7 PC 回放测试；已购紫色无 LDO SCD40 与 ZT102A，到货接线实测 |
 | **阶段 2** | **Wi-Fi 无线串口桥（ESP32-C3）** | ⬜ 待开始 | 经 USART1 + 局域网 TCP/TLS 替代数据线；无线控音、断网保本地采样、603 B 突发无丢帧 |
 | **阶段 3** | **PM2.5/PM10（PMS5003）** | ⬜ 待开始 | 接 USART2 只收（PA3）+ SET 控休眠（PA4）；分隔风道，风扇停启与 30 s 预热提示正常 |

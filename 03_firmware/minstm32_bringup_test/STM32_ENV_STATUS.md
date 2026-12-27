@@ -61,15 +61,16 @@
 
 ---
 
-## 4. 当前固件与 PC 伴侣端实况（实机运行 `FW v2.8.0`）
+## 4. 当前固件、Git 与 PC 伴侣端实况（实机运行 `FW v2.9.0`）
 
-> **实机核验记录（2026-12-27）**：已通过 `minstm32_serial` (`COM3`) 烧录并实机握手确认 `DEV_INFO = FW v2.8.0 | proto_ver=1 | LCD=320x240`；第 6 页 `KEY1` 诊断界面空板实测 `P5 (PC11/PC12)` 软件 I²C **`0x50(EEP):ACK`**、**`0x62(SCD):NACK`**，确认 V3.5 `P5` 总线可用。
+> **实机核验记录（2026-12-27）**：已通过 `minstm32_serial` (`COM3`) 烧录并实机握手确认 `DEV_INFO = FW v2.9.0 | proto_ver=1 | LCD=320x240`；第 6 页 `KEY1` 诊断界面空板实测 `P5 (PC11/PC12)` 软件 I²C **`0x50(EEP):ACK`**、**`0x62(SCD):NACK`**；板载红外 `PA1 (TIM5_CH2)` 与第 7 页测试页及 `DS0` 25 ms 红灯反馈已上线；`SERIAL_RX_BUFFER_SIZE=512` 与 `DEV_INFO` 重启即时补推已生效。  
+> **Git / GitHub 状态（2026-12-27）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`（`main` 追踪 `origin/main`，SSH Ed25519 认证通过，根提交 `6056254` 已推送 53 个文件；`.gitignore` 排除 `_archive_esp32_pcb/`、`00_specs/minstm32_refs/`、`.pio/` 与编译产物，保留 `output/pdf/`）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
-- **当前源码与实机版本**：**`FW v2.8.0`**（6 页 UI：`PAGE_SYSMON` / `PAGE_MEDIA` / `PAGE_AQUARIUM` / `PAGE_CLOCK` / `PAGE_MARKETS` / `PAGE_ENV`）
-- **本机构建资源实测**（`minstm32_serial`）：
-  - **Flash（text + data）**：**`67,764 B`** / 262,144 B（`25.8%`）
-  - **静态 RAM（data + bss）**：**`26,820 B`** / 49,152 B（`54.6%`，剩余 **`22,332 B`** 供栈、堆与串口缓冲）
+- **当前源码与实机版本**：**`FW v2.9.0`**（7 页 UI：`PAGE_SYSMON` / `PAGE_MEDIA` / `PAGE_AQUARIUM` / `PAGE_CLOCK` / `PAGE_MARKETS` / `PAGE_ENV` / `PAGE_IR`）
+- **本机构建资源实测**（`minstm32_serial`，含 `SERIAL_RX_BUFFER_SIZE=512`）：
+  - **Flash（text + data）**：**`77,820 B`** / 262,144 B（`29.7%`）
+  - **静态 RAM（data + bss）**：**`29,680 B`** / 49,152 B（`60.4%`，剩余 **`19,472 B`** 供栈与堆）
 - **核心源码模块**：
   - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：6 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、SCD40 全页后台采集与 MCU 负载统计。
   - [src/env_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.h) / [src/env_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.cpp)：平台无关环境采集核心（Sensirion CRC8、SCD40 解析、动态超时、44 点趋势断口队列），配套 PC 回放测试 [test_host/test_env_core_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_env_core_replay.cpp)（7/7 通过）。
@@ -113,6 +114,6 @@ Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup
 ## 6. 下一步开发待办（对接指导手册阶段 1–4 与板载扩展）
 
 1. **阶段 1（CO₂ 硬件验收）**：已购紫色无 LDO SCD40 模块（板载 `10 kΩ` 上拉，针序 `GND/VDD/SCL/SDA`）与 ZT102A 万用表；到货后复测 `P5` 电压/裸板功耗并接入 `VOUT1 (3.3V)` + `P5 (PC11/PC12)` 完成实机读数与通风对比验收。
-2. **板载红外遥控模块开发**：核对 MiniSTM32 V3.5 原理图/IO 分配表中红外接收头（`REMOTE_IN`）引脚与定时器输入捕获冲突情况，开发 NEC 红外解码驱动并接入整机交互（翻页/切主题/喂食/控音/背光等）。
+2. **板载红外遥控模块开发**：✅ 已完成（`TIM5_CH2` 输入捕获、正点原子码表、第 7 页 `PAGE_IR` 测试页、`DS0` 25 ms 红灯提示、PC 端 5/5 回放单测通过）。
 3. **阶段 2（Wi-Fi）**：抽出 `pc_monitor.py` 传输层支持局域网 TLS/TCP 连接 ESP32-C3 无线串口桥；实测并增大 STM32 串口接收缓冲应对 603 B 切页突发；按需评估 `0x83` 环境上报。
 4. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。
