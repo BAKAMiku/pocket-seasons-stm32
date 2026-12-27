@@ -51,9 +51,13 @@ static const uint16_t RANK_COLORS[RAM_TOP_MAX] = {
     COL_SLATE   // #5 石板灰蓝
 };
 
-constexpr uint8_t HIST_LEN = 44; // 44 根 3px 步进趋势柱 = 132px
+constexpr uint8_t  HIST_LEN = 44;             // 44 根 3px 步进趋势柱 = 132px（5s/根，覆盖 220s）
+constexpr uint32_t CPU_HIST_INTERVAL_MS = 5000UL;
 static uint8_t  s_cpuHist[HIST_LEN] = {0};
 static uint8_t  s_histHead = 0;
+static uint32_t s_histWinStartMs = 0;
+static uint32_t s_histSum = 0;
+static uint16_t s_histCount = 0;
 static uint32_t s_peakRxBps = 0;
 static uint32_t s_peakTxBps = 0;
 static bool     s_lastOnline = false;
@@ -128,9 +132,38 @@ static void drawStatusBadge(bool online) {
 void sysmonInit() {
     memset(s_cpuHist, 0, sizeof(s_cpuHist));
     s_histHead = 0;
+    s_histWinStartMs = 0;
+    s_histSum = 0;
+    s_histCount = 0;
     s_peakRxBps = 0;
     s_peakTxBps = 0;
     s_lastOnline = false;
+}
+
+void sysmonRecordCpuSample(uint8_t cpuPct, uint32_t nowMs) {
+    if (cpuPct > 100) cpuPct = 100;
+
+    // 首次收到数据时立即落盘第 1 根柱子，并开启 5 秒均值窗口
+    if (s_histWinStartMs == 0) {
+        s_cpuHist[s_histHead] = cpuPct;
+        s_histHead = (uint8_t)((s_histHead + 1) % HIST_LEN);
+        s_histWinStartMs = (nowMs == 0) ? 1UL : nowMs;
+        s_histSum = 0;
+        s_histCount = 0;
+        return;
+    }
+
+    s_histSum += cpuPct;
+    s_histCount++;
+
+    if ((int32_t)(nowMs - s_histWinStartMs) >= (int32_t)CPU_HIST_INTERVAL_MS) {
+        uint8_t avgPct = (s_histCount > 0) ? (uint8_t)(s_histSum / s_histCount) : cpuPct;
+        s_cpuHist[s_histHead] = avgPct;
+        s_histHead = (uint8_t)((s_histHead + 1) % HIST_LEN);
+        s_histWinStartMs = (nowMs == 0) ? 1UL : nowMs;
+        s_histSum = 0;
+        s_histCount = 0;
+    }
 }
 
 void sysmonResetPeaks() {
@@ -250,9 +283,7 @@ void sysmonUpdate(const SysStats& s, bool online, uint8_t themeIdx) {
     lcdDrawText(16, 46, buf, cpuCol, COL_CARD, 3, 4);
     drawProgressBar(16, 71, 132, 7, cpuPct, cpuCol);
 
-    // 44 点 CPU 历史柱状趋势图 (x=16..147, y=83..112, h=30)
-    s_cpuHist[s_histHead] = cpuPct;
-    s_histHead = (uint8_t)((s_histHead + 1) % HIST_LEN);
+    // 44 点 CPU 历史柱状趋势图 (x=16..147, y=83..112, h=30)，每 5 秒后台记录一根
     for (uint8_t i = 0; i < HIST_LEN; i++) {
         uint8_t idx = (uint8_t)((s_histHead + i) % HIST_LEN);
         uint8_t val = s_cpuHist[idx];

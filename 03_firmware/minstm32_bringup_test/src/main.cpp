@@ -143,6 +143,7 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
                 g_app.stats.second     = f.payload[22];
                 g_app.stats.flags      = f.payload[23];
                 g_app.statsDirty       = true;
+                sysmonRecordCpuSample(g_app.stats.cpuPct, now);
 
                 // 同步时钟到页面 2 / 4 / 5
                 g_app.media.hour   = g_app.stats.hour;

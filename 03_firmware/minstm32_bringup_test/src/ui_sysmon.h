@@ -26,6 +26,7 @@ struct SysStats {
 };
 
 void sysmonInit();
+void sysmonRecordCpuSample(uint8_t cpuPct, uint32_t nowMs);
 void sysmonDrawStatic(bool online, uint8_t themeIdx);
 void sysmonUpdate(const SysStats& s, bool online, uint8_t themeIdx);
 void sysmonResetPeaks();
