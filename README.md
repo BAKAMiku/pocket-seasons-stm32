@@ -1,7 +1,7 @@
 # 桌面四季（Pocket Seasons）— MiniSTM32 V3.5 整机项目总览
 
 > **文档用途**：本项目根目录总入口，面向个人开发与新接手 AI Agent 的快速上下文文档。  
-> **最后同步时间**：`2026-12-27`  
+> **最后同步时间**：`2026-12-28`  
 > **当前技术路线**：**全面转向正点原子 MiniSTM32 V3.5 开发板整机方案**（原 ESP32-S3 定制画板方案已废弃，历史资料统一归档于 `_archive_esp32_pcb/`）。  
 > **核心执行手册**：[桌面四季_STM32整机指导手册.md](file:///e:/TMP/下载/学习/PCB/桌面四季_STM32整机指导手册.md)（[可打印 PDF](file:///e:/TMP/下载/学习/PCB/output/pdf/桌面四季_STM32整机指导手册.pdf)）
 
@@ -27,11 +27,11 @@
 - **插电 · 电脑离线**：本地空气页与鱼缸持续工作，电脑数据自动标记离线，CO₂ / 温湿度 / PM 照常采样更新。
 - **拔线移动**：内置电池与电源路径管理保障切换不断电不重启；熄屏休眠并暂停 PM 风扇，CO₂ 与温湿度继续更新，点亮即可查看。
 
-### 当前源码实况（`FW v2.9.0`，已烧录实机验证）
-- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **7 页 UI**（新增第 6 页室内空气监测 `PAGE_ENV = 5` 与第 7 页红外遥控测试页 `PAGE_IR = 6`）、电阻触摸（喂鱼/切时钟主题/P5 切换 `1D/1Y` 年线）、板载 NEC 红外遥控（`PA1 / TIM5_CH2` + `DS0` 红灯 25 ms 接收指示）、重构底部 16 px MCU 资源条（键位指导 + 右下角 `P1/7..P7/7` 分页标识）、USB/USART1 双通道二进制协议解析（`SERIAL_RX_BUFFER_SIZE=512`），以及 `env_core` + P5 软件 I²C + SCD40 非阻塞驱动（空板实测 `0x50(EEP):ACK`，PC 回放测试通过）。
-- **实测静态资源**：Flash `77,820 B / 256 KiB`（`29.7%`），静态 RAM `29,680 B / 48 KiB`（`60.4%`，剩余 `19,472 B` 供栈与堆）。
-- **PC 伴侣端**：`04_pc_companion/pc_monitor.py`（配合 `data_feeds.py`、`protocol.py`），1 Hz 推送系统指标（Top5 进程与主频 4 s 缓存，稳态整机 CPU `~0.12%`）、按变化推送媒体与音量、定时拉取天气与 6 标的日内/近 1 年年线行情（`A50` 年线走新浪 `CHA50CFD` 日 K，失败 60 s 快速重试）、响应 `0x81` 控音及 `0x82 DEV_INFO` 重启即时补推。
-- **Git / GitHub 版本管理**：已初始化本地仓库并关联 `origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`（分支 `main` 追踪 `origin/main`，SSH Ed25519 认证已通过）；[.gitignore](file:///e:/TMP/下载/学习/PCB/.gitignore) 排除 `_archive_esp32_pcb/`、`00_specs/minstm32_refs/`、`.pio/` 与构建产物，纳入 `output/pdf/` 及全部核心文档与源码；安全扫描无凭证泄露。
+### 当前源码实况（Git 标签 `v2.9.1` / `main` @ `bc35477`，已烧录实机验证）
+- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **7 页 UI**（P1 赛博鱼缸 / P2 PC 系统监控 / P3 媒体控制 / P4 时钟天气 / P5 行情 `1D/1Y` / P6 室内空气监测 `PAGE_ENV=5` / P7 红外遥控测试 `PAGE_IR=6`，点击 P7 进入**坦克大战**小游戏）、板载 NEC 红外遥控（`PA1 / TIM5_CH2` 32 位时间戳防溢出截断，实机 `F=19/R=12/E=0/GLT=0`）、`CMD_GET_DIAG`/`CMD_IR_DIAG`/`CMD_IR_PULSES` 调试接口、底部 16 px MCU 资源条与 `SERIAL_RX_BUFFER_SIZE=512`。
+- **实测静态资源**：Flash `88,768 B / 256 KiB`（`33.9%`），静态 RAM `28,944 B / 48 KiB`（`58.9%`，剩余 `20,208 B` 供栈与堆）。
+- **PC 伴侣端**：`04_pc_companion/pc_monitor.py`（配合 `data_feeds.py`、`protocol.py`、`read_ir_diag.py`），1 Hz 推送系统指标、按变化推送媒体与音量、定时拉取天气与行情、响应 `0x81` 控音及 `0x82 DEV_INFO` 重启即时补推。
+- **Git / GitHub 版本管理**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；唯一长期分支 `main` 指向 `bc35477`（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；旧分支 `feat/cyber-aquarium`、`坦克大战` 均已合入并清理。
 
 ---
 
