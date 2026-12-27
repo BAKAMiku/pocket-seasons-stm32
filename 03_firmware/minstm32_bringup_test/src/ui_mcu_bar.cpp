@@ -132,7 +132,7 @@ void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount) {
         case 3: keyHint = "TAP/OK:THM WK:PG"; break;
         case 4: keyHint = "TAP/OK:1Y  WK:PG"; break;
         case 5: keyHint = "K0:CH K1:DIAG WK"; break;
-        case 6: keyHint = "K0:MOD K1:CLR WK"; break;
+        case 6: keyHint = "TAP:TANK K0/1 WK"; break;
         default: break;
     }
     lcdDrawText(175, 229, keyHint, COLOR_WHITE, COL_BAR_BG, 1, 18);

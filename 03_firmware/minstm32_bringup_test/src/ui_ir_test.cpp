@@ -209,6 +209,7 @@ void irTestDrawStatic(bool pcOnline) {
     lcdDrawHLine(0, 24, LCD_W, COL_BORDER);
     lcdDrawText(10, 8, "IR TEST", COLOR_CYAN, COL_HEADER, 1, 10);
     lcdDrawText(60, 8, "PA1/TIM5", COL_MUTED, COL_HEADER, 1, 10);
+    lcdDrawText(116, 8, "| TAP:TANK", COL_AMBER, COL_HEADER, 1, 12);
     drawModeBadge(s_captureMode);
 
     // 2. 遥控器电量/发射状态横幅边框 (y=28..55)

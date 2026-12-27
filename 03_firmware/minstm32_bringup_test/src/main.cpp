@@ -28,6 +28,7 @@
 #include "ui_mcu_bar.h"
 #include "ui_media.h"
 #include "ui_sysmon.h"
+#include "ui_tank_battle.h"
 
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
@@ -73,6 +74,7 @@ struct AppState {
 
     bool        envDirty      = false;
     bool        irDirty       = false;
+    bool        irGameActive  = false;
     bool        uiDirtyStatic = true;
 };
 
@@ -342,6 +344,7 @@ static void pollTransport(Stream& port, ps_proto::FrameParser& parser) {
 static void switchToPage(UiPage nextPage, uint32_t now) {
     if (nextPage >= PAGE_COUNT) return;
     g_app.page          = nextPage;
+    g_app.irGameActive  = false;
     g_app.uiDirtyStatic = true;
     g_app.statsDirty    = true;
     g_app.mediaDirty    = true;
@@ -385,6 +388,12 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             lcdSetBacklight(true);
             touchReset(now);
         }
+        return;
+    }
+
+    // 页面 7 处于坦克大战游戏模式时，所有遥控器按键交由游戏处理
+    if (g_app.page == PAGE_IR && g_app.irGameActive) {
+        tankBattleOnIr(ev, now);
         return;
     }
 
@@ -527,6 +536,7 @@ void setup() {
     marketsInit();
     envUiInit();
     irTestInit();
+    tankBattleInit();
     g_scd40.init(millis());
     irReceiverInit();
 
@@ -717,7 +727,9 @@ void loop() {
             }
         }
     } else if (g_app.page == PAGE_IR) {
-        // 页面 7：KEY0 / 触屏切换 CAPTURE/LIVE 模式，KEY1 清空历史与计数
+        // 页面 7：
+        //   - 测试模式：KEY0 切 CAPTURE/LIVE，KEY1 清空统计，点击屏幕进入坦克大战
+        //   - 游戏模式：KEY1 或点击右下角 EXIT 退出回红外测试页
         bool k0Low = (digitalRead(PIN_KEY0) == LOW);
         if (k0Low != k0IrLastRaw) {
             k0IrLastRaw = k0Low;
@@ -725,7 +737,7 @@ void loop() {
         }
         if ((now - k0IrChangeMs >= 30UL) && (k0Low != k0IrStableLow)) {
             k0IrStableLow = k0Low;
-            if (k0IrStableLow) {
+            if (k0IrStableLow && !g_app.irGameActive) {
                 irTestToggleCaptureMode();
                 g_app.irDirty = true;
             }
@@ -739,9 +751,16 @@ void loop() {
         if ((now - k1IrChangeMs >= 30UL) && (k1Low != k1IrStableLow)) {
             k1IrStableLow = k1Low;
             if (k1IrStableLow) {
-                irTestClear();
-                irReceiverResetStats();
-                g_app.irDirty = true;
+                if (g_app.irGameActive) {
+                    g_app.irGameActive  = false;
+                    g_app.uiDirtyStatic = true;
+                    g_app.irDirty       = true;
+                    touchReset(now);
+                } else {
+                    irTestClear();
+                    irReceiverResetStats();
+                    g_app.irDirty = true;
+                }
             }
         }
 
@@ -749,9 +768,16 @@ void loop() {
         if (touchPollClick(now, tapX, tapY)) {
             if (!lcdIsBacklightOn()) {
                 lcdSetBacklight(true);
-            } else {
-                irTestToggleCaptureMode();
-                g_app.irDirty = true;
+            } else if (!g_app.irGameActive) {
+                g_app.irGameActive  = true;
+                tankBattleEnter(now);
+                g_app.uiDirtyStatic = true;
+                touchReset(now);
+            } else if (tankBattleOnTouch(tapX, tapY, now)) {
+                g_app.irGameActive  = false;
+                g_app.uiDirtyStatic = true;
+                g_app.irDirty       = true;
+                touchReset(now);
             }
         }
     }
@@ -848,20 +874,33 @@ void loop() {
             didWork = true;
         }
     } else if (g_app.page == PAGE_IR) {
-        if (g_app.uiDirtyStatic) {
-            irTestDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
-            mcuBarUpdate(mcuStats);
-            g_app.uiDirtyStatic = false;
-            g_app.irDirty = true;
-            lastIrUiTickMs = 0;
-            didWork = true;
-        }
-        if (g_app.irDirty || (now - lastIrUiTickMs >= 80UL)) {
-            lastIrUiTickMs = now;
-            irTestUpdate(irReceiverStats(), irReceiverPinLevel(), g_app.online, now);
-            g_app.irDirty = false;
-            didWork = true;
+        if (g_app.irGameActive) {
+            if (g_app.uiDirtyStatic) {
+                tankBattleDrawStatic();
+                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+                mcuBarUpdate(mcuStats);
+                g_app.uiDirtyStatic = false;
+                didWork = true;
+            }
+            if (tankBattleTick(now)) {
+                didWork = true;
+            }
+        } else {
+            if (g_app.uiDirtyStatic) {
+                irTestDrawStatic(g_app.online);
+                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+                mcuBarUpdate(mcuStats);
+                g_app.uiDirtyStatic = false;
+                g_app.irDirty = true;
+                lastIrUiTickMs = 0;
+                didWork = true;
+            }
+            if (g_app.irDirty || (now - lastIrUiTickMs >= 80UL)) {
+                lastIrUiTickMs = now;
+                irTestUpdate(irReceiverStats(), irReceiverPinLevel(), g_app.online, now);
+                g_app.irDirty = false;
+                didWork = true;
+            }
         }
     }
 
