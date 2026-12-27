@@ -8,7 +8,9 @@
  *       * 2 条 4 倍面积大型赛博鱼 (42x24：赛博锦鲤 + 霓虹蓝吊大鱼)
  *       * 1 只赛博小海龟 (36x20)
  *       * 1 只在缸底左右两边极其缓慢游动的荧光五角海星 (13x13)
- *   - KEY0 支持多次叠加撒食（上限 32 颗），状态徽章简洁显示 [FEEDING!] / [CRUISING]
+ *   - 简洁顶部留白（已移除 TANK #01 / CRUISING 常驻文字），仅在喂食时显示 [FEEDING!]
+ *   - 生态互动：乌龟每隔 45~75 s（随机节奏）潜行尝试啃一口海星，海星受惊逃跑并缺失一块触手，18~25 s 后先萌芽再长回
+ *   - KEY0 支持多次叠加撒食（上限 32 颗），喂食优先于追海星
  */
 
 #include "ui_aquarium.h"
@@ -107,18 +109,34 @@ struct Fish {
     uint8_t     phase;
 };
 
+enum TurtleState : uint8_t {
+    TURTLE_CRUISE      = 0,
+    TURTLE_STALK_STAR  = 1,
+    TURTLE_NIBBLE_STAR = 2,
+    TURTLE_RECOVER     = 3,
+};
+
 struct Turtle {
-    float x, y;
-    float vx, vy;
-    float cruiseVx;
-    float homeY;
-    bool  facingRight;
+    float       x, y;
+    float       vx, vy;
+    float       cruiseVx;
+    float       homeY;
+    bool        facingRight;
+    TurtleState state;
+    uint32_t    nextStarAttemptMs;
+    uint32_t    stateStartMs;
+    uint8_t     nibbleTicks;
+    bool        nibbleTriggered;
 };
 
 struct Starfish {
-    float x, y;
-    float vx;
-    float baseY;
+    float    x, y;
+    float    vx;
+    float    baseY;
+    uint8_t  fleeTicks;
+    float    fleeDir;
+    int8_t   missingArm;  // -1=完整, 0=上臂, 1=左臂, 2=右臂
+    uint32_t regrowAtMs;  // 完全长回时刻
 };
 
 struct Bubble {
@@ -163,11 +181,18 @@ static void drawStatusBadge(bool online) {
     s_lastOnline = online;
 }
 
+static void scheduleNextStarAttempt(uint32_t nowMs, bool firstTime = false) {
+    // 符合桌面美学节奏：首次约 25~35s，之后随机 45~75s 尝试一次，从容自然不打扰
+    uint32_t delayMs = firstTime ? (25000UL + (fastRand() % 10001UL))
+                                 : (45000UL + (fastRand() % 30001UL));
+    s_turtle.nextStarAttemptMs = nowMs + delayMs;
+}
+
 static void drawTankStateBadge(bool feeding) {
     if (feeding) {
         lcdDrawText(238, 33, "[FEEDING!]", COL_AMBER, COL_WATER, 1, 10);
     } else {
-        lcdDrawText(238, 33, "[CRUISING]", COLOR_CYAN, COL_WATER, 1, 10);
+        lcdFillRect(238, 33, 66, 8, COL_WATER);
     }
     s_lastFeedBadge = feeding;
 }
@@ -293,14 +318,30 @@ static void drawTurtleToBuf(int16_t x, int16_t y, bool right, bool flipDown) {
     }
 }
 
-// 底部缓慢游动的五角荧光海星 (13x13)
-static void drawStarfishToBuf(int16_t x, int16_t y, bool altPose) {
+// 底部缓慢游动的五角荧光海星 (13x13)，支持缺失一块触手及再生萌芽
+static void drawStarfishToBuf(int16_t x, int16_t y, bool altPose, int8_t missingArm, bool regrowing) {
     if (y + 13 <= s_curStripY0 || y >= s_curStripY0 + s_curStripH) return;
     bufFillRect(x + 4, y + 4, 5, 5, COL_CORAL);
     bufFillRect(x + 5, y + 5, 3, 3, 0xFFE0);
-    bufFillRect(x + 5, y + (altPose ? 0 : 1), 3, 4, COL_CORAL);
-    bufFillRect(x + (altPose ? 0 : 1), y + 4, 4, 3, COL_CORAL);
-    bufFillRect(x + (altPose ? 9 : 8), y + 4, 4, 3, COL_CORAL);
+    // 触手 0: 上臂
+    if (missingArm != 0) {
+        bufFillRect(x + 5, y + (altPose ? 0 : 1), 3, 4, COL_CORAL);
+    } else if (regrowing) {
+        bufFillRect(x + 5, y + 2, 3, 2, COL_CORAL); // 再生小芽
+    }
+    // 触手 1: 左臂
+    if (missingArm != 1) {
+        bufFillRect(x + (altPose ? 0 : 1), y + 4, 4, 3, COL_CORAL);
+    } else if (regrowing) {
+        bufFillRect(x + 2, y + 4, 2, 3, COL_CORAL); // 再生小芽
+    }
+    // 触手 2: 右臂
+    if (missingArm != 2) {
+        bufFillRect(x + (altPose ? 9 : 8), y + 4, 4, 3, COL_CORAL);
+    } else if (regrowing) {
+        bufFillRect(x + 9, y + 4, 2, 3, COL_CORAL); // 再生小芽
+    }
+    // 下方两只脚
     bufFillRect(x + 2, y + 8, 3, 4, COL_CORAL);
     bufFillRect(x + 8, y + 8, 3, 4, COL_CORAL);
     bufFillRect(x + 1, y + 10, 2, 2, COL_CORAL);
@@ -338,19 +379,28 @@ void aquariumInit() {
         s_fish[i].phase       = i * 19;
     }
 
-    s_turtle.x           = 130.0f;
-    s_turtle.y           = 166.0f;
-    s_turtle.vx          = 0.25f;
-    s_turtle.vy          = 0.0f;
-    s_turtle.cruiseVx    = 0.25f;
-    s_turtle.homeY       = 166.0f;
-    s_turtle.facingRight = true;
+    s_turtle.x                 = 130.0f;
+    s_turtle.y                 = 166.0f;
+    s_turtle.vx                = 0.25f;
+    s_turtle.vy                = 0.0f;
+    s_turtle.cruiseVx          = 0.25f;
+    s_turtle.homeY             = 166.0f;
+    s_turtle.facingRight       = true;
+    s_turtle.state             = TURTLE_CRUISE;
+    s_turtle.nextStarAttemptMs = 0;
+    s_turtle.stateStartMs      = 0;
+    s_turtle.nibbleTicks       = 0;
+    s_turtle.nibbleTriggered   = false;
 
     // 1 只在缸底左右两边非常缓慢游动的荧光海星 (0.08 px/帧)
-    s_star.x     = 60.0f;
-    s_star.y     = 190.0f;
-    s_star.vx    = 0.08f;
-    s_star.baseY = 190.0f;
+    s_star.x          = 60.0f;
+    s_star.y          = 190.0f;
+    s_star.vx         = 0.08f;
+    s_star.baseY      = 190.0f;
+    s_star.fleeTicks  = 0;
+    s_star.fleeDir    = 1.0f;
+    s_star.missingArm = -1;
+    s_star.regrowAtMs = 0;
 
     for (uint8_t i = 0; i < NUM_BUBBLES; i++) {
         s_bubbles[i].x  = (float)(32 + i * 48);
@@ -378,8 +428,6 @@ void aquariumDrawStatic(bool online) {
 
     lcdFillRect(TANK_X0, TANK_Y0, TANK_W, TANK_H, COL_WATER);
     lcdDrawRect(TANK_X0, TANK_Y0, TANK_W, TANK_H, COL_BORDER);
-    lcdFillRect(TANK_X0, TANK_Y0, 3, 18, COLOR_CYAN);
-    lcdDrawText(16, 33, "TANK #01", COLOR_CYAN, COL_WATER, 1, 9);
     drawTankStateBadge(s_feeding);
 
     for (int16_t wx = 12; wx < 306; wx += 14) {
@@ -467,9 +515,17 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
         for (uint8_t i = 0; i < MAX_FOOD; i++) s_food[i].active = false;
         for (uint8_t i = 0; i < NUM_FISH; i++) s_fish[i].vy = 0.25f + (i % 3) * 0.10f;
         s_turtle.vy = 0.25f;
+        if (s_turtle.nextStarAttemptMs < nowMs + 8000UL) {
+            s_turtle.nextStarAttemptMs = nowMs + 8000UL + (fastRand() % 6001UL);
+        }
     }
     if (s_feeding != s_lastFeedBadge) {
         drawTankStateBadge(s_feeding);
+    }
+
+    // 首次运行时初始化下一次“尝试吃海星”的随机时刻
+    if (s_turtle.nextStarAttemptMs == 0) {
+        scheduleNextStarAttempt(nowMs, true);
     }
 
     // 物理更新：气泡、鱼粮
@@ -530,8 +586,13 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
         if (fabsf(f.vx) > 0.08f) f.facingRight = (f.vx > 0.0f);
     }
 
-    // 物理更新：小海龟
+    // 物理更新：小海龟（喂食优先；空闲时每隔 18~28 s 潜行靠近尝试吃海星）
     if (s_feeding) {
+        if (s_turtle.state != TURTLE_CRUISE) {
+            s_turtle.state = TURTLE_CRUISE;
+            s_turtle.nibbleTicks = 0;
+            s_turtle.nibbleTriggered = false;
+        }
         float d2 = 0.0f;
         int8_t bestIdx = findNearestFood(s_turtle.x + 18.0f, s_turtle.y + 10.0f, d2);
         if (bestIdx >= 0) {
@@ -548,7 +609,92 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
         }
         s_turtle.x += s_turtle.vx;
         s_turtle.y += s_turtle.vy;
+    } else if (s_turtle.state == TURTLE_STALK_STAR) {
+        // 潜行游向海星上方偏前的位置
+        float starCx = s_star.x + 6.5f;
+        float starCy = s_star.y + 4.0f;
+        float headX  = s_turtle.facingRight ? (s_turtle.x + 32.0f) : (s_turtle.x + 4.0f);
+        float headY  = s_turtle.y + 10.0f;
+        float dx = starCx - headX;
+        float dy = (starCy - 2.0f) - headY;
+        float dist = sqrtf(dx * dx + dy * dy);
+
+        if (dist < 14.0f) {
+            s_turtle.state = TURTLE_NIBBLE_STAR;
+            s_turtle.stateStartMs = nowMs;
+            s_turtle.nibbleTicks = 0;
+            s_turtle.nibbleTriggered = false;
+            s_turtle.vx *= 0.25f;
+            s_turtle.vy *= 0.25f;
+        } else if (nowMs - s_turtle.stateStartMs >= 14000UL) {
+            // 超时兜底（避免极端情况一直追逐）
+            s_turtle.state = TURTLE_RECOVER;
+            s_turtle.stateStartMs = nowMs;
+        } else {
+            float spd = 0.56f;
+            s_turtle.vx = s_turtle.vx * 0.88f + (dx / dist) * spd * 0.12f;
+            s_turtle.vy = s_turtle.vy * 0.88f + (dy / dist) * spd * 0.12f;
+            s_turtle.x += s_turtle.vx;
+            s_turtle.y += s_turtle.vy;
+        }
+    } else if (s_turtle.state == TURTLE_NIBBLE_STAR) {
+        // 短暂俯身“啃一口”尝试动作（约 1.2s = 30 帧）
+        s_turtle.nibbleTicks++;
+        s_turtle.facingRight = ((s_star.x + 6.5f) >= (s_turtle.x + 18.0f));
+        s_turtle.vx *= 0.80f;
+        float dipOffset = (s_turtle.nibbleTicks < 12) ? 0.18f : -0.10f;
+        s_turtle.y += dipOffset;
+
+        if (!s_turtle.nibbleTriggered && s_turtle.nibbleTicks >= 10) {
+            s_turtle.nibbleTriggered = true;
+            // 海星受惊：朝远离乌龟的方向弹跳滑走
+            s_star.fleeTicks = 50; // 约 2.0s
+            bool starOnRight = ((s_star.x + 6.5f) >= (s_turtle.x + 18.0f));
+            s_star.fleeDir   = starOnRight ? 1.0f : -1.0f;
+            // 如果靠近边缘则反方向逃窜，避免撞墙原地抖动
+            if (s_star.x < 56.0f)       s_star.fleeDir =  1.0f;
+            else if (s_star.x > 250.0f) s_star.fleeDir = -1.0f;
+            // 缺少一块触手（优先咬乌龟靠近的那一侧，偶尔咬上臂），18~25s 后再生
+            if (s_star.missingArm < 0) {
+                uint32_t r = fastRand() % 3;
+                if (r == 0) {
+                    s_star.missingArm = 0; // 上臂
+                } else {
+                    s_star.missingArm = starOnRight ? 1 : 2; // 靠近乌龟的左/右臂
+                }
+                s_star.regrowAtMs = nowMs + 18000UL + (fastRand() % 7001UL);
+            }
+            // 借用一颗气泡放到两者之间，营造“噗嗤咬掉一角冒泡泡”的生动反馈
+            s_bubbles[0].x = s_star.x + 6.0f;
+            s_bubbles[0].y = s_star.y - 2.0f;
+        }
+
+        if (s_turtle.nibbleTicks >= 30) {
+            s_turtle.state = TURTLE_RECOVER;
+            s_turtle.stateStartMs = nowMs;
+        }
+    } else if (s_turtle.state == TURTLE_RECOVER) {
+        // 缓慢上浮回巡游层并恢复悠闲巡游
+        float dyHome = s_turtle.homeY - s_turtle.y;
+        s_turtle.vy = dyHome * 0.035f;
+        if (s_turtle.vy > 0.35f) s_turtle.vy = 0.35f;
+        if (s_turtle.vy < -0.35f) s_turtle.vy = -0.35f;
+        float targetVx = s_turtle.facingRight ? fabsf(s_turtle.cruiseVx) : -fabsf(s_turtle.cruiseVx);
+        s_turtle.vx = s_turtle.vx * 0.90f + targetVx * 0.10f;
+        s_turtle.x += s_turtle.vx;
+        s_turtle.y += s_turtle.vy;
+
+        if ((fabsf(dyHome) < 4.0f && nowMs - s_turtle.stateStartMs >= 1600UL) ||
+            (nowMs - s_turtle.stateStartMs >= 3200UL)) {
+            s_turtle.state = TURTLE_CRUISE;
+            scheduleNextStarAttempt(nowMs, false);
+        }
     } else {
+        // TURTLE_CRUISE：悠闲巡游，到达随机间隔后发起一次尝试吃海星
+        if (nowMs >= s_turtle.nextStarAttemptMs) {
+            s_turtle.state = TURTLE_STALK_STAR;
+            s_turtle.stateStartMs = nowMs;
+        }
         float dyHome = (s_turtle.homeY + sinf(s_tickCount * 0.025f) * 6.0f) - s_turtle.y;
         s_turtle.vy = dyHome * 0.025f;
         if (s_turtle.vy > 0.35f) s_turtle.vy = 0.35f;
@@ -562,23 +708,56 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
     else if (s_turtle.x > 270.0f) { s_turtle.x = 270.0f; s_turtle.vx = -fabsf(s_turtle.vx); s_turtle.facingRight = false; }
     if (s_turtle.y < 48.0f) s_turtle.y = 48.0f;
     if (s_turtle.y > 176.0f) s_turtle.y = 176.0f;
-    if (fabsf(s_turtle.vx) > 0.06f) s_turtle.facingRight = (s_turtle.vx > 0.0f);
-
-    // 物理更新：1 只在底部左右两边很缓慢游动的海星
-    s_star.x += s_star.vx;
-    if (s_star.x < 18.0f) {
-        s_star.x = 18.0f;
-        s_star.vx = fabsf(s_star.vx);
-    } else if (s_star.x > 286.0f) {
-        s_star.x = 286.0f;
-        s_star.vx = -fabsf(s_star.vx);
+    if (s_turtle.state != TURTLE_NIBBLE_STAR && fabsf(s_turtle.vx) > 0.06f) {
+        s_turtle.facingRight = (s_turtle.vx > 0.0f);
     }
-    s_star.y = s_star.baseY + sinf(s_tickCount * 0.03f) * 1.5f;
+
+    // 海星触手再生计时：完全长回前最后 3.5s 进入萌芽阶段
+    if (s_star.missingArm >= 0 && (int32_t)(nowMs - s_star.regrowAtMs) >= 0) {
+        s_star.missingArm = -1;
+        s_star.regrowAtMs = 0;
+    }
+    bool starRegrowing = (s_star.missingArm >= 0) &&
+                         ((int32_t)(s_star.regrowAtMs - nowMs) <= 3500);
+
+    // 物理更新：1 只在底部左右两边很缓慢游动的海星（被乌龟啃咬时受惊弹跳滑走）
+    if (s_star.fleeTicks > 0) {
+        s_star.fleeTicks--;
+        float fleeRatio = (float)s_star.fleeTicks / 50.0f; // 1.0 -> 0.0 平滑减速
+        float fleeSpeed = 0.08f + 0.58f * fleeRatio;
+        s_star.vx = s_star.fleeDir * fleeSpeed;
+        s_star.x += s_star.vx;
+        if (s_star.x < 18.0f) {
+            s_star.x = 18.0f;
+            s_star.fleeDir = 1.0f;
+            s_star.vx = fabsf(s_star.vx);
+        } else if (s_star.x > 286.0f) {
+            s_star.x = 286.0f;
+            s_star.fleeDir = -1.0f;
+            s_star.vx = -fabsf(s_star.vx);
+        }
+        float hop = sinf((1.0f - fleeRatio) * 3.1415926f * 3.0f) * (3.5f * fleeRatio);
+        s_star.y = s_star.baseY - fabsf(hop);
+        if (s_star.fleeTicks == 0) {
+            s_star.vx = s_star.fleeDir * 0.08f;
+        }
+    } else {
+        s_star.x += s_star.vx;
+        if (s_star.x < 18.0f) {
+            s_star.x = 18.0f;
+            s_star.vx = fabsf(s_star.vx);
+        } else if (s_star.x > 286.0f) {
+            s_star.x = 286.0f;
+            s_star.vx = -fabsf(s_star.vx);
+        }
+        s_star.y = s_star.baseY + sinf(s_tickCount * 0.03f) * 1.5f;
+    }
 
     // 分带合成渲染（零黑块、零残影、零闪烁）
     uint8_t wagDiv  = s_feeding ? 4 : 8;
-    bool flipDown   = ((s_tickCount / (s_feeding ? 6 : 12)) % 2) == 0;
-    bool starAlt    = ((s_tickCount / 18) % 2) == 0;
+    uint8_t flipDiv = (s_feeding || s_turtle.state == TURTLE_STALK_STAR || s_turtle.state == TURTLE_NIBBLE_STAR) ? 6 : 12;
+    bool flipDown   = ((s_tickCount / flipDiv) % 2) == 0;
+    bool starAlt    = ((s_tickCount / (s_star.fleeTicks > 0 ? 5 : 18)) % 2) == 0;
 
     for (int16_t sy = 0; sy < VIEW_H; sy += STRIP_H) {
         s_curStripY0 = VIEW_Y + sy;
@@ -592,8 +771,8 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
         drawSeaweedToBuf(292, 204, 46);
         drawSeaweedToBuf(300, 204, 30);
 
-        // Layer 2: 底部缓慢游动的荧光海星
-        drawStarfishToBuf((int16_t)s_star.x, (int16_t)s_star.y, starAlt);
+        // Layer 2: 底部缓慢游动的荧光海星（含缺角与萌芽再生状态）
+        drawStarfishToBuf((int16_t)s_star.x, (int16_t)s_star.y, starAlt, s_star.missingArm, starRegrowing);
 
         // Layer 3: 上升气泡
         for (uint8_t i = 0; i < NUM_BUBBLES; i++) {
