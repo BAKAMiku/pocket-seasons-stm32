@@ -1,0 +1,39 @@
+# ===== 废弃历史归档 & 第三方大体积参考资料 =====
+_archive_esp32_pcb/
+00_specs/minstm32_refs/
+
+# ===== PlatformIO / 编译产物 =====
+**/.pio/
+**/build/
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+*.d
+*.exe
+
+# ===== Python 缓存与虚拟环境 =====
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# ===== 编辑器与系统临时文件 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.bak
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 敏感信息 =====
+.env
+*.key
+*.pem

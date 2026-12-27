@@ -1,0 +1,479 @@
+"""
+Windows PC 双页桌面监控发送端（MiniSTM32 320x240 LCD）
+  - 页面 1 (CMD_SYS_STATS = 0x05 + CMD_RAM_TOP5 = 0x07) : CPU 占用/主频 + 网卡上下行 + 内存总量与 Top5 进程 + 时钟
+  - 页面 2 (CMD_MEDIA_DETAIL = 0x06) : Windows 系统主音量/静音状态 + SMTC 正在播放媒体详情（标题/歌手/专辑/来源）
+  - 反向控音 (DEV_EVENT = 0x81)      : 响应页面 2 的 KEY0(VOL-) / KEY1(VOL+)，实时增减 Windows 系统主音量
+
+用法示例：
+  python pc_monitor.py                 # 自动探测 COM 口，1Hz 实时推送双页数据
+  python pc_monitor.py --port COM3 -v  # 指定串口并打印日志
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+import datetime
+import sys
+import threading
+import time
+from typing import Optional
+
+import psutil
+import serial
+from serial.tools import list_ports
+
+from data_feeds import MarketFeed, WeatherFeed
+from protocol import (
+    Cmd,
+    DevEventType,
+    FrameParser,
+    build_heartbeat,
+    build_markets,
+    build_markets_1y,
+    build_media_detail,
+    build_ram_top5,
+    build_sys_stats,
+    build_weather,
+    parse_dev_event,
+    parse_dev_info,
+)
+
+KNOWN_VIDS = (0x0483, 0x303A, 0x1A86)
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+KEYEVENTF_KEYUP = 0x0002
+
+
+def send_volume_key(vk: int) -> None:
+    try:
+        u32 = ctypes.windll.user32
+        u32.keybd_event(vk, 0, 0, 0)
+        u32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+
+
+class WindowsVolumeController:
+    """使用 pycaw 读取并控制 Windows 系统主音量与静音状态。"""
+
+    def __init__(self) -> None:
+        self._endpoint = None
+        self._fallback_vol = 50
+        self._fallback_muted = False
+        try:
+            from ctypes import POINTER, cast
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+            devices = AudioUtilities.GetSpeakers()
+            # 兼容新旧版本 pycaw
+            if hasattr(devices, "EndpointVolume"):
+                self._endpoint = devices.EndpointVolume
+            else:
+                interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                self._endpoint = cast(interface, POINTER(IAudioEndpointVolume))
+        except Exception:
+            self._endpoint = None
+
+    @property
+    def available(self) -> bool:
+        return self._endpoint is not None
+
+    def get_state(self) -> tuple[int, bool]:
+        if self._endpoint is not None:
+            try:
+                scalar = float(self._endpoint.GetMasterVolumeLevelScalar())
+                muted = bool(self._endpoint.GetMute())
+                return max(0, min(100, int(round(scalar * 100)))), muted
+            except Exception:
+                pass
+        return self._fallback_vol, self._fallback_muted
+
+    def adjust(self, delta_pct: int) -> tuple[int, bool]:
+        if self._endpoint is not None:
+            try:
+                cur, _ = self.get_state()
+                nxt = max(0, min(100, cur + delta_pct))
+                self._endpoint.SetMasterVolumeLevelScalar(nxt / 100.0, None)
+                if delta_pct > 0:
+                    self._endpoint.SetMute(0, None)
+                return self.get_state()
+            except Exception:
+                pass
+        send_volume_key(VK_VOLUME_UP if delta_pct > 0 else VK_VOLUME_DOWN)
+        self._fallback_vol = max(0, min(100, self._fallback_vol + delta_pct))
+        return self._fallback_vol, self._fallback_muted
+
+
+class WindowsSmtcReader:
+    """后台异步读取 Windows SMTC 正在播放的多媒体详细信息（歌名/歌手/专辑/来源应用/播放态）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._play_state = 0  # 0=IDLE, 1=PLAYING, 2=PAUSED
+        self._title = ""
+        self._artist = ""
+        self._album = ""
+        self._source = ""
+        self.available = False
+
+        try:
+            import winsdk.windows.media.control  # noqa: F401
+            self.available = True
+            threading.Thread(target=self._worker, daemon=True).start()
+        except Exception:
+            self.available = False
+
+    def _worker(self) -> None:
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+        )
+
+        async def fetch_session(mgr) -> None:
+            session = mgr.get_current_session()
+            if session is None:
+                with self._lock:
+                    self._play_state = 0
+                    self._title = ""
+                    self._artist = ""
+                    self._album = ""
+                    self._source = ""
+                return
+
+            info = session.get_playback_info()
+            props = await session.try_get_media_properties_async()
+            st = info.playback_status
+            if st == PlaybackStatus.PLAYING:
+                play_state = 1
+            elif st == PlaybackStatus.PAUSED:
+                play_state = 2
+            else:
+                play_state = 0
+
+            src_raw = (session.source_app_user_model_id or "").strip()
+            # 简化过长的 UWP AppID，仅保留易读应用名
+            if "!" in src_raw:
+                src_raw = src_raw.split("!")[-1]
+            if "\\" in src_raw:
+                src_raw = src_raw.split("\\")[-1]
+
+            with self._lock:
+                self._play_state = play_state
+                self._title = (props.title or "").strip()
+                self._artist = (props.artist or "").strip()
+                self._album = (props.album_title or "").strip()
+                self._source = src_raw
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        mgr = None
+        while not self._stop.is_set():
+            try:
+                if mgr is None:
+                    mgr = loop.run_until_complete(MediaManager.request_async())
+                loop.run_until_complete(fetch_session(mgr))
+            except Exception:
+                mgr = None
+            self._stop.wait(1.0)
+
+    def get_snapshot(self) -> tuple[int, str, str, str, str]:
+        with self._lock:
+            return self._play_state, self._title, self._artist, self._album, self._source
+
+    def close(self) -> None:
+        self._stop.set()
+
+
+def find_target_port(explicit_port: Optional[str]) -> Optional[str]:
+    if explicit_port:
+        return explicit_port
+    ports = list(list_ports.comports())
+    for vid in KNOWN_VIDS:
+        for p in ports:
+            if p.vid == vid:
+                return p.device
+    for p in ports:
+        desc = (p.description or "").lower()
+        if "ch340" in desc or "stm32" in desc or "usb serial" in desc:
+            return p.device
+    return None
+
+
+def fmt_bps(bps: float) -> str:
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):5.1f} MB/s"
+    return f"{bps / 1024:5.1f} KB/s"
+
+
+def collect_top5_ram_apps() -> list[tuple[str, int]]:
+    """按进程名聚合（合并同名多进程如 chrome/Code）并返回内存占用前 5 名 (name, rss_mb)。"""
+    totals: dict[str, int] = {}
+    display_names: dict[str, str] = {}
+    for proc in psutil.process_iter(["name", "memory_info"]):
+        try:
+            name = (proc.info.get("name") or "").strip()
+            mi = proc.info.get("memory_info")
+            if not name or mi is None or mi.rss <= 0:
+                continue
+            low = name.lower()
+            if low in ("system idle process", "memory compression", "memcompression", "svchost.exe", "svchost"):
+                continue
+            base = name[:-4] if low.endswith(".exe") else name
+            key = base.lower()
+            totals[key] = totals.get(key, 0) + int(mi.rss)
+            if key not in display_names:
+                display_names[key] = base
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    return [(display_names[k], max(1, v // (1024 * 1024))) for k, v in ranked]
+
+
+def run_monitor(args: argparse.Namespace) -> int:
+    vol_ctrl = WindowsVolumeController()
+    smtc = WindowsSmtcReader()
+    weather_feed = WeatherFeed(city_override=args.city)
+    market_feed = MarketFeed()
+
+    print("=== Windows PC Multi-Page Monitor -> MiniSTM32 (320x240) ===")
+    print(f"  Volume Backend   : {'pycaw (Windows Master)' if vol_ctrl.available else 'fallback (VK media keys)'}")
+    print(f"  Media Backend    : {'winsdk (Windows SMTC)' if smtc.available else 'unavailable'}")
+    print(f"  Weather / Market : Enabled (Open-Meteo/wttr + A50/QQQ/DJI/BTC/ETH/USDCNY)")
+    print(f"  Refresh Interval : {args.interval:.2f}s ({1.0 / args.interval:.1f} Hz)")
+    print("  Press Ctrl+C to stop.\n")
+
+    psutil.cpu_percent(interval=None)
+    prev_net = psutil.net_io_counters()
+    prev_t = time.monotonic()
+    seq = 0
+
+    try:
+        while True:
+            port_name = find_target_port(args.port)
+            if not port_name:
+                print("[WAIT] 未发现 STM32 串口，2 秒后重试...", flush=True)
+                time.sleep(2.0)
+                continue
+
+            print(f"[CONN] 正在连接 {port_name} @ {args.baud} ...", flush=True)
+            try:
+                ser = serial.Serial()
+                ser.port = port_name
+                ser.baudrate = args.baud
+                ser.timeout = 0.02
+                ser.write_timeout = 0.2
+                # 正点原子 CH340 一键下载电路：DTR=False & RTS=False 保持 Q2 截止，绝不误复位
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
+
+                with ser:
+                    parser = FrameParser()
+                    ser.write(build_heartbeat(seq, uptime_ms=None))
+                    seq = (seq + 1) & 0xFF
+                    last_media_tuple = None
+                    last_media_push = 0.0
+                    last_vol_poll = 0.0
+                    vol_pct, muted = vol_ctrl.get_state()
+                    last_weather_push = 0.0
+                    last_market_push = 0.0
+                    last_market_1y_push = 0.0
+                    last_slow_sys_poll = 0.0
+                    last_resync_ms = 0.0
+                    cached_cpu_mhz = 0
+                    cached_top5: list[tuple[str, int]] = []
+                    next_sys_push = 0.0
+                    print(f"[OK]   已连接 {port_name}，开始多页实时推送。", flush=True)
+
+                    while True:
+                        t_loop = time.monotonic()
+                        vol_changed = False
+
+                        # 1. 处理开发板上报帧（DEV_INFO + 页面 2 按键控音 DEV_EVENT）
+                        if ser.in_waiting > 0:
+                            for frame in parser.feed(ser.read(ser.in_waiting)):
+                                if frame.cmd == Cmd.DEV_INFO:
+                                    info = parse_dev_info(frame.payload)
+                                    if info:
+                                        print(
+                                            f"[DEV_INFO] FW v{info.fw_major}.{info.fw_minor}.{info.fw_patch} "
+                                            f"| LCD={info.width}x{info.height}",
+                                            flush=True,
+                                        )
+                                        # 收到重启/握手回报后立即触发一次全页补推（1s 防抖防重复 DEV_INFO 刷屏）
+                                        now_rs = time.monotonic()
+                                        if (now_rs - last_resync_ms) >= 1.0:
+                                            last_resync_ms = now_rs
+                                            next_sys_push = 0.0
+                                            last_slow_sys_poll = 0.0
+                                            last_media_push = 0.0
+                                            last_weather_push = 0.0
+                                            last_market_push = 0.0
+                                            last_market_1y_push = 0.0
+                                elif frame.cmd == Cmd.DEV_EVENT:
+                                    evt = parse_dev_event(frame.payload)
+                                    if evt:
+                                        if evt.event_type == DevEventType.ROTATE_LEFT:
+                                            v, m = vol_ctrl.adjust(-4)
+                                            vol_changed = True
+                                            print(f"[KEY0] VOL- -> {v}% (muted={m})", flush=True)
+                                        elif evt.event_type == DevEventType.ROTATE_RIGHT:
+                                            v, m = vol_ctrl.adjust(+4)
+                                            vol_changed = True
+                                            print(f"[KEY1] VOL+ -> {v}% (muted={m})", flush=True)
+
+                        # 2. 按严格 1s 周期采集并推送页面 1：CPU / 网络 / 内存（Top5 进程与主频每 4s 刷新以降低 CPU 开销）
+                        if t_loop >= next_sys_push:
+                            next_sys_push = t_loop + args.interval
+                            cpu_pct = int(round(psutil.cpu_percent(interval=None)))
+                            refresh_slow = (last_slow_sys_poll == 0.0) or ((t_loop - last_slow_sys_poll) >= 4.0)
+                            if refresh_slow:
+                                freq = psutil.cpu_freq()
+                                cached_cpu_mhz = int(round(freq.current)) if freq and freq.current else 0
+                                cached_top5 = collect_top5_ram_apps()
+                                last_slow_sys_poll = t_loop
+
+                            vm = psutil.virtual_memory()
+                            ram_pct = int(round(vm.percent))
+                            ram_used_mb = int(vm.used // (1024 * 1024))
+                            ram_total_mb = int(vm.total // (1024 * 1024))
+
+                            cur_net = psutil.net_io_counters()
+                            now_t = time.monotonic()
+                            dt = max(0.05, now_t - prev_t)
+                            rx_bps = max(0, int((cur_net.bytes_recv - prev_net.bytes_recv) / dt))
+                            tx_bps = max(0, int((cur_net.bytes_sent - prev_net.bytes_sent) / dt))
+                            prev_net = cur_net
+                            prev_t = now_t
+
+                            now_dt = datetime.datetime.now()
+                            ser.write(
+                                build_sys_stats(
+                                    seq=seq,
+                                    cpu_pct=cpu_pct,
+                                    ram_pct=ram_pct,
+                                    cpu_mhz=cached_cpu_mhz,
+                                    ram_used_mb=ram_used_mb,
+                                    ram_total_mb=ram_total_mb,
+                                    net_rx_bps=rx_bps,
+                                    net_tx_bps=tx_bps,
+                                    hour=now_dt.hour,
+                                    minute=now_dt.minute,
+                                    second=now_dt.second,
+                                )
+                            )
+                            seq = (seq + 1) & 0xFF
+                            if refresh_slow:
+                                time.sleep(0.012)
+                                ser.write(build_ram_top5(seq=seq, entries=cached_top5))
+                                seq = (seq + 1) & 0xFF
+
+                            if args.verbose:
+                                top1 = f"{cached_top5[0][0]}:{cached_top5[0][1]}M" if cached_top5 else "-"
+                                _, title_v, _, _, _ = smtc.get_snapshot()
+                                print(
+                                    f"[{now_dt.strftime('%H:%M:%S')}] "
+                                    f"CPU {cpu_pct:3d}% | RAM {ram_pct:3d}% ({top1}) | "
+                                    f"DN {fmt_bps(rx_bps)} | VOL {vol_pct:3d}%{'(M)' if muted else ''} | "
+                                    f"MEDIA={title_v or 'Idle'}",
+                                    flush=True,
+                                )
+
+                        # 3. 采集并推送页面 2：音量 / 静音 / 正在播放多媒体详情
+                        now_m = time.monotonic()
+                        if vol_changed or (now_m - last_vol_poll >= 0.12):
+                            vol_pct, muted = vol_ctrl.get_state()
+                            last_vol_poll = now_m
+                        play_state, title, artist, album, source = smtc.get_snapshot()
+                        cur_media = (play_state, vol_pct, muted, title, artist, album, source)
+                        if vol_changed or cur_media != last_media_tuple or (now_m - last_media_push >= 1.5):
+                            ser.write(
+                                build_media_detail(
+                                    seq=seq,
+                                    play_state=play_state,
+                                    vol_pct=vol_pct,
+                                    muted=muted,
+                                    title=title,
+                                    artist=artist,
+                                    album=album,
+                                    source=source,
+                                )
+                            )
+                            seq = (seq + 1) & 0xFF
+                            last_media_tuple = cur_media
+                            last_media_push = now_m
+
+                        # 4. 推送页面 4：日期与实时天气（每 5 秒推送一次）
+                        if now_m - last_weather_push >= 5.0:
+                            ws = weather_feed.get_snapshot()
+                            dt_now = datetime.datetime.now()
+                            ser.write(
+                                build_weather(
+                                    seq=seq,
+                                    year=dt_now.year,
+                                    month=dt_now.month,
+                                    day=dt_now.day,
+                                    weekday=dt_now.weekday(),
+                                    weather_code=ws.weather_code,
+                                    temp_c=ws.temp_c,
+                                    feels_c=ws.feels_c,
+                                    temp_min_c=ws.temp_min_c,
+                                    temp_max_c=ws.temp_max_c,
+                                    humidity=ws.humidity,
+                                    wind_kmh=ws.wind_kmh,
+                                    city=ws.city,
+                                    cond=ws.cond,
+                                )
+                            )
+                            seq = (seq + 1) & 0xFF
+                            last_weather_push = now_m
+
+                        # 5. 推送页面 5：6 标的日内金融行情（每 4 秒推送一次）
+                        if now_m - last_market_push >= 4.0:
+                            mkt_items = market_feed.get_snapshot()
+                            ser.write(build_markets(seq=seq, items=mkt_items))
+                            seq = (seq + 1) & 0xFF
+                            last_market_push = now_m
+
+                        # 5.5 推送页面 5：6 标的近 1 年年线行情（与日内错峰，每 6 秒推送一次）
+                        if (now_m - last_market_1y_push >= 6.0) and (now_m - last_market_push >= 1.5):
+                            mkt_1y = market_feed.get_snapshot_1y()
+                            ser.write(build_markets_1y(seq=seq, items=mkt_1y))
+                            seq = (seq + 1) & 0xFF
+                            last_market_1y_push = now_m
+
+                        # 短步进等待，保证按键控音响应极快（~30ms）
+                        now_s = time.monotonic()
+                        rem = min(next_sys_push - now_s, 0.03)
+                        if rem > 0.001 and ser.in_waiting == 0:
+                            time.sleep(rem)
+
+            except (serial.SerialException, OSError) as exc:
+                print(f"[DISC] 串口断开 ({exc})，2 秒后自动重连...", flush=True)
+                time.sleep(2.0)
+    except KeyboardInterrupt:
+        print("\n[EXIT] 已停止 Windows PC 双页监控发送端。")
+    finally:
+        smtc.close()
+        weather_feed.close()
+        market_feed.close()
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Windows PC Multi-Page Monitor -> MiniSTM32")
+    ap.add_argument("--port", type=str, default=None, help="指定串口号（默认自动探测）")
+    ap.add_argument("--baud", type=int, default=115200, help="串口波特率（默认 115200）")
+    ap.add_argument("--interval", type=float, default=1.0, help="系统指标推送周期秒数（默认 1.0s）")
+    ap.add_argument("--city", type=str, default=None, help="覆盖天气城市名（默认按 IP 自动定位）")
+    ap.add_argument("-v", "--verbose", action="store_true", help="终端打印实时状态")
+    return run_monitor(ap.parse_args())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

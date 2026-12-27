@@ -1,0 +1,86 @@
+#pragma once
+
+#include <Arduino.h>
+#include <stdint.h>
+
+namespace ps_proto {
+
+constexpr uint8_t  SOF0          = 0xAA;
+constexpr uint8_t  SOF1          = 0x55;
+constexpr uint8_t  PROTO_VER     = 0x01;
+constexpr uint16_t MAX_PAYLOAD   = 256;
+constexpr uint32_t OFFLINE_MS    = 10000;
+
+// 命令字定义（对齐 SSOT §7.2，扩展 0x05 PC 系统监控遥测）
+enum Cmd : uint8_t {
+    CMD_HEARTBEAT    = 0x01, // PC -> 设备
+    CMD_MEDIA_META   = 0x02, // PC -> 设备
+    CMD_SPECTRUM_FFT = 0x03, // PC -> 设备
+    CMD_DISPLAY_CTRL = 0x04, // PC -> 设备
+    CMD_SYS_STATS    = 0x05, // PC -> 设备（CPU/内存/网络/时钟 24B 紧凑遥测）
+    CMD_MEDIA_DETAIL = 0x06, // PC -> 设备（音量/静音/播放态/歌名/歌手/专辑/来源）
+    CMD_RAM_TOP5     = 0x07, // PC -> 设备（内存占用 Top5 进程名与 RSS MB）
+    CMD_WEATHER      = 0x08, // PC -> 设备（日期/星期/实时天气/温湿度/风速/城市）
+    CMD_MARKETS      = 0x09, // PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
+    CMD_MARKETS_1Y   = 0x0A, // PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
+    CMD_DEV_EVENT    = 0x81, // 设备 -> PC
+    CMD_DEV_INFO     = 0x82, // 设备 -> PC
+};
+
+// 设备上报事件类型（SSOT §7.2）
+enum DevEventType : uint8_t {
+    EVT_SHORT_PRESS  = 1,
+    EVT_LONG_PRESS   = 2,
+    EVT_DOUBLE_CLICK = 3,
+    EVT_ROTATE_LEFT  = 4,
+    EVT_ROTATE_RIGHT = 5,
+};
+
+struct Frame {
+    uint8_t  ver;
+    uint8_t  cmd;
+    uint8_t  seq;
+    uint16_t len;
+    uint8_t  payload[MAX_PAYLOAD];
+};
+
+uint16_t crc16CcittFalse(const uint8_t* data, size_t len);
+
+class FrameParser {
+public:
+    FrameParser() { reset(); }
+    void reset();
+
+    // 喂入单字节；当解析到完整且 CRC 校验通过的帧时返回 true，并将结果写入 outFrame
+    bool feed(uint8_t byte, Frame& outFrame);
+
+    uint32_t rxFrames()  const { return rxFrames_; }
+    uint32_t crcErrors() const { return crcErrors_; }
+
+private:
+    enum State : uint8_t {
+        WAIT_SOF0,
+        WAIT_SOF1,
+        READ_HEADER,
+        READ_PAYLOAD,
+        READ_CRC_LO,
+        READ_CRC_HI
+    };
+
+    State    state_;
+    uint8_t  header_[5]; // VER, CMD, SEQ, LEN_LO, LEN_HI
+    uint8_t  hdrIdx_;
+    uint16_t payIdx_;
+    uint16_t payLen_;
+    uint8_t  crcLo_;
+    uint8_t  payloadBuf_[MAX_PAYLOAD];
+    uint32_t rxFrames_;
+    uint32_t crcErrors_;
+};
+
+// 向任意 Arduino Stream（Serial USB CDC 或 Serial1 USART1）发送协议帧
+void sendFrame(Stream& port, uint8_t cmd, uint8_t seq, const uint8_t* payload, uint16_t len);
+void sendDevEvent(Stream& port, uint8_t& seq, DevEventType evt, uint8_t mode);
+void sendDevInfo(Stream& port, uint8_t& seq, uint8_t major, uint8_t minor, uint8_t patch, uint16_t width, uint16_t height);
+
+} // namespace ps_proto

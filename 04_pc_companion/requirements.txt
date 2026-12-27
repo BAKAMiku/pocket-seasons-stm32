@@ -1,0 +1,8 @@
+# 基础必选（当前本机已安装）
+pyserial>=3.5
+psutil>=5.9
+
+# 可选增强（解锁完整 Windows 系统主音量 + SMTC 媒体详情）
+pycaw>=20240210
+comtypes>=1.4.0
+winsdk>=1.0.0b10

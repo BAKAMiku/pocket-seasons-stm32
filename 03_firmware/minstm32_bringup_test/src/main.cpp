@@ -1,0 +1,819 @@
+/**
+ * 正点原子 MiniSTM32 (STM32F103RCT6) — Windows PC 双页桌面监控终端 v1.5
+ *
+ * 指示灯与按键规范：
+ *   - LED0 (PA8, 红灯): 常灭
+ *   - LED1 (PD2, 绿灯): 1 秒慢闪（亮 1s / 灭 1s），代表程序正常运行
+ *   - WK_UP (PA0): 全局向后翻页（页面 1 <-> 页面 2）
+ *   - KEY0 (PC5) / KEY1 (PA15):
+ *       * 页面 1（Windows PC 系统监控）: 禁用
+ *       * 页面 2（电脑音量与多媒体详情）: KEY0=音量减, KEY1=音量加（上报 DEV_EVENT 0x81）
+ *   - RESET (NRST): 硬件强制重启
+ */
+
+#include <Arduino.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ir_receiver.h"
+#include "lcd_driver.h"
+#include "protocol_cdc.h"
+#include "scd40_driver.h"
+#include "touch_xpt2046.h"
+#include "ui_aquarium.h"
+#include "ui_clock_weather.h"
+#include "ui_env.h"
+#include "ui_ir_test.h"
+#include "ui_markets.h"
+#include "ui_mcu_bar.h"
+#include "ui_media.h"
+#include "ui_sysmon.h"
+
+// ===================== 1. 硬件引脚与版本定义 =====================
+constexpr uint8_t FW_MAJOR = 2;
+constexpr uint8_t FW_MINOR = 9;
+constexpr uint8_t FW_PATCH = 0;
+
+constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
+constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
+constexpr uint32_t PIN_KEY0      = PC5;  // 上拉，按下 LOW
+constexpr uint32_t PIN_KEY1      = PA15; // 上拉，按下 LOW（需禁 JTAG）
+constexpr uint32_t PIN_WKUP      = PA0;  // 下拉，按下 HIGH
+
+// ===================== 2. 运行态数据模型 =====================
+enum UiPage : uint8_t {
+    PAGE_SYSMON   = 0, // 页面 1：Windows PC CPU/网络/内存 Top5 监控
+    PAGE_MEDIA    = 1, // 页面 2：Windows 音量与多媒体详情
+    PAGE_AQUARIUM = 2, // 页面 3：赛博鱼缸（KEY0 / 触屏喂食）
+    PAGE_CLOCK    = 3, // 页面 4：桌面四季 · 复古翻页时钟 + 实时天气
+    PAGE_MARKETS  = 4, // 页面 5：全球金融行情看板（A50/QQQ/DJI/BTC/ETH/USDCNY）
+    PAGE_ENV      = 5, // 页面 6：室内空气监测（SCD40 CO2 + 温湿度，独立于 PC 运行）
+    PAGE_IR       = 6, // 页面 7：红外遥控测试页（PA1 / TIM5_CH2 NEC 码值与按键显示）
+    PAGE_COUNT    = 7
+};
+
+struct AppState {
+    UiPage      page          = PAGE_SYSMON;
+    bool        online        = false;
+    uint32_t    lastCommMs    = 0;
+    uint8_t     themeIdx      = 0;
+
+    SysStats    stats         = {};
+    bool        statsDirty    = false;
+
+    MediaDetail media         = {};
+    bool        mediaDirty    = false;
+
+    WeatherInfo weather       = {};
+    bool        weatherDirty  = false;
+
+    MarketBoard markets       = {};
+    MarketBoard markets1y     = {};
+    bool        marketsDirty  = false;
+
+    bool        envDirty      = false;
+    bool        irDirty       = false;
+    bool        uiDirtyStatic = true;
+};
+
+static AppState g_app;
+static Scd40Driver g_scd40;
+static ir_nec::RepeatThrottle g_irVolThrottle;
+static bool     g_irRedLedActive  = false;
+static uint32_t g_irRedLedStartMs = 0;
+static ps_proto::FrameParser g_usbParser;
+static ps_proto::FrameParser g_uartParser;
+static uint8_t g_txSeq = 0;
+static Stream* g_activePort = nullptr;
+
+static inline uint16_t rdU16LE(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t rdU32LE(const uint8_t* p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void copyField(char* dst, size_t dstCap, const uint8_t* src, uint16_t& offset, uint16_t totalLen, uint8_t fieldLen) {
+    uint16_t avail = (offset < totalLen) ? (totalLen - offset) : 0;
+    uint16_t n = (fieldLen < avail) ? fieldLen : avail;
+    size_t copyN = (n < dstCap - 1) ? n : (dstCap - 1);
+    if (copyN > 0) {
+        memcpy(dst, src + offset, copyN);
+    }
+    dst[copyN] = '\0';
+    offset = (uint16_t)(offset + n);
+}
+
+// ===================== 3. 协议帧处理 =====================
+static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
+    g_activePort = &srcPort;
+    uint32_t now = millis();
+    bool wasOffline = !g_app.online;
+    g_app.lastCommMs = now;
+
+    if (wasOffline) {
+        g_app.online = true;
+        g_app.statsDirty = true;
+        g_app.mediaDirty = true;
+        ps_proto::sendDevInfo(srcPort, g_txSeq, FW_MAJOR, FW_MINOR, FW_PATCH, LCD_W, LCD_H);
+    }
+
+    switch (f.cmd) {
+        case ps_proto::CMD_HEARTBEAT:
+            if (f.len == 0) {
+                ps_proto::sendDevInfo(srcPort, g_txSeq, FW_MAJOR, FW_MINOR, FW_PATCH, LCD_W, LCD_H);
+            }
+            break;
+
+        case ps_proto::CMD_SYS_STATS:
+            if (f.len >= 24) {
+                g_app.stats.cpuPct     = f.payload[0];
+                g_app.stats.ramPct     = f.payload[1];
+                g_app.stats.cpuMhz     = rdU16LE(&f.payload[2]);
+                g_app.stats.ramUsedMb  = rdU32LE(&f.payload[4]);
+                g_app.stats.ramTotalMb = rdU32LE(&f.payload[8]);
+                g_app.stats.netRxBps   = rdU32LE(&f.payload[12]);
+                g_app.stats.netTxBps   = rdU32LE(&f.payload[16]);
+                g_app.stats.hour       = f.payload[20];
+                g_app.stats.minute     = f.payload[21];
+                g_app.stats.second     = f.payload[22];
+                g_app.stats.flags      = f.payload[23];
+                g_app.statsDirty       = true;
+
+                // 同步时钟到页面 2 / 4 / 5
+                g_app.media.hour   = g_app.stats.hour;
+                g_app.media.minute = g_app.stats.minute;
+                g_app.media.second = g_app.stats.second;
+                if (g_app.page == PAGE_MEDIA) {
+                    g_app.mediaDirty = true;
+                } else if (g_app.page == PAGE_CLOCK) {
+                    g_app.weatherDirty = true;
+                } else if (g_app.page == PAGE_MARKETS) {
+                    g_app.marketsDirty = true;
+                } else if (g_app.page == PAGE_ENV) {
+                    g_app.envDirty = true;
+                }
+            }
+            break;
+
+        case ps_proto::CMD_MEDIA_DETAIL:
+            if (f.len >= 7) {
+                g_app.media.playState = f.payload[0];
+                g_app.media.volPct    = (f.payload[1] > 100) ? 100 : f.payload[1];
+                g_app.media.muted     = f.payload[2];
+                uint8_t titleLen      = f.payload[3];
+                uint8_t artistLen     = f.payload[4];
+                uint8_t albumLen      = f.payload[5];
+                uint8_t sourceLen     = f.payload[6];
+
+                uint16_t off = 7;
+                copyField(g_app.media.title,  sizeof(g_app.media.title),  f.payload, off, f.len, titleLen);
+                copyField(g_app.media.artist, sizeof(g_app.media.artist), f.payload, off, f.len, artistLen);
+                copyField(g_app.media.album,  sizeof(g_app.media.album),  f.payload, off, f.len, albumLen);
+                copyField(g_app.media.source, sizeof(g_app.media.source), f.payload, off, f.len, sourceLen);
+                g_app.mediaDirty = true;
+            }
+            break;
+
+        case ps_proto::CMD_RAM_TOP5:
+            if (f.len >= 1) {
+                uint8_t cnt = f.payload[0];
+                if (cnt > RAM_TOP_MAX) cnt = RAM_TOP_MAX;
+                uint16_t off = 1;
+                uint8_t parsed = 0;
+                for (uint8_t i = 0; i < cnt; i++) {
+                    if (off + 5 > f.len) break;
+                    uint32_t mb = rdU32LE(&f.payload[off]);
+                    uint8_t nlen = f.payload[off + 4];
+                    off = (uint16_t)(off + 5);
+                    copyField(g_app.stats.topApps[i].name, sizeof(g_app.stats.topApps[i].name), f.payload, off, f.len, nlen);
+                    g_app.stats.topApps[i].memMb = mb;
+                    parsed++;
+                }
+                for (uint8_t i = parsed; i < RAM_TOP_MAX; i++) {
+                    g_app.stats.topApps[i].name[0] = '\0';
+                    g_app.stats.topApps[i].memMb = 0;
+                }
+                g_app.stats.topAppCount = parsed;
+                g_app.statsDirty = true;
+            }
+            break;
+
+        case ps_proto::CMD_WEATHER:
+            if (f.len >= 14) {
+                g_app.weather.valid       = true;
+                g_app.weather.year        = rdU16LE(&f.payload[0]);
+                g_app.weather.month       = f.payload[2];
+                g_app.weather.day         = f.payload[3];
+                g_app.weather.weekday     = f.payload[4];
+                g_app.weather.weatherCode = f.payload[5];
+                g_app.weather.tempC       = (int8_t)f.payload[6];
+                g_app.weather.feelsC      = (int8_t)f.payload[7];
+                g_app.weather.tempMinC    = (int8_t)f.payload[8];
+                g_app.weather.tempMaxC    = (int8_t)f.payload[9];
+                g_app.weather.humidity    = f.payload[10];
+                g_app.weather.windKmh     = f.payload[11];
+                uint8_t cityLen           = f.payload[12];
+                uint8_t condLen           = f.payload[13];
+                uint16_t off = 14;
+                copyField(g_app.weather.city, sizeof(g_app.weather.city), f.payload, off, f.len, cityLen);
+                copyField(g_app.weather.cond, sizeof(g_app.weather.cond), f.payload, off, f.len, condLen);
+                g_app.weatherDirty = true;
+            }
+            break;
+
+        case ps_proto::CMD_MARKETS:
+        case ps_proto::CMD_MARKETS_1Y:
+            if (f.len >= 1) {
+                MarketBoard& target = (f.cmd == ps_proto::CMD_MARKETS_1Y) ? g_app.markets1y : g_app.markets;
+                uint8_t cnt = f.payload[0];
+                if (cnt > MARKET_COUNT) cnt = MARKET_COUNT;
+                uint16_t off = 1;
+                uint8_t parsed = 0;
+                for (uint8_t i = 0; i < cnt; i++) {
+                    if (off + 29 > f.len) break;
+                    MarketQuote& q = target.items[i];
+                    memcpy(q.symbol, &f.payload[off], 6);
+                    q.symbol[6] = '\0';
+                    memcpy(q.priceStr, &f.payload[off + 6], 10);
+                    q.priceStr[10] = '\0';
+                    q.chgPctX100 = (int16_t)rdU16LE(&f.payload[off + 16]);
+                    q.valid = (f.payload[off + 18] != 0);
+                    memcpy(q.spark, &f.payload[off + 19], SPARK_LEN);
+                    off = (uint16_t)(off + 29);
+                    parsed++;
+                }
+                target.count = parsed;
+                g_app.marketsDirty = true;
+            }
+            break;
+
+        case ps_proto::CMD_DISPLAY_CTRL:
+            if (f.len >= 1) {
+                lcdSetBacklight(f.payload[0] > 0);
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void pollTransport(Stream& port, ps_proto::FrameParser& parser) {
+    ps_proto::Frame frame;
+    int budget = 256;
+    while (budget-- > 0 && port.available() > 0) {
+        int ch = port.read();
+        if (ch < 0) break;
+        if (parser.feed((uint8_t)ch, frame)) {
+            handleIncomingFrame(frame, port);
+        }
+    }
+}
+
+static void switchToPage(UiPage nextPage, uint32_t now) {
+    if (nextPage >= PAGE_COUNT) return;
+    g_app.page          = nextPage;
+    g_app.uiDirtyStatic = true;
+    g_app.statsDirty    = true;
+    g_app.mediaDirty    = true;
+    g_app.weatherDirty  = true;
+    g_app.marketsDirty  = true;
+    g_app.envDirty      = true;
+    g_app.irDirty       = true;
+    touchReset(now);
+}
+
+static void adjustVolumeByStep(int8_t dir) {
+    if (g_app.online && g_activePort) {
+        ps_proto::sendDevEvent(*g_activePort,
+                               g_txSeq,
+                               (dir < 0) ? ps_proto::EVT_ROTATE_LEFT : ps_proto::EVT_ROTATE_RIGHT,
+                               static_cast<uint8_t>(g_app.page));
+    }
+    if (dir < 0) {
+        if (g_app.media.volPct >= 2) g_app.media.volPct -= 2;
+        else g_app.media.volPct = 0;
+    } else {
+        if (g_app.media.volPct <= 98) g_app.media.volPct += 2;
+        else g_app.media.volPct = 100;
+    }
+    g_app.mediaDirty = true;
+}
+
+static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
+    // 收到红外信号，DS0 红灯点亮 25ms 提示
+    g_irRedLedActive  = true;
+    g_irRedLedStartMs = now;
+    digitalWrite(PIN_LED_RED, LOW);
+
+    // 始终同步记录到第 7 页测试页历史
+    irTestRecordEvent(ev);
+    g_app.irDirty = true;
+
+    // 若背光已关闭：任意红外新按键先仅唤醒背光，避免盲操误翻页/误喂食
+    if (!lcdIsBacklightOn()) {
+        if (!ev.isRepeat) {
+            lcdSetBacklight(true);
+            touchReset(now);
+        }
+        return;
+    }
+
+    // 页面 7 处于 CAPTURE 测试模式时，拦截所有红外键仅在 LCD 上展示
+    if (g_app.page == PAGE_IR && irTestIsCaptureMode()) {
+        return;
+    }
+
+    // 音量键支持按住连发（150ms 节流）
+    if (ev.key == ir_nec::KEY_VOL_DOWN || ev.key == ir_nec::KEY_VOL_UP) {
+        if (g_irVolThrottle.shouldTrigger(ev, true, 150UL)) {
+            adjustVolumeByStep((ev.key == ir_nec::KEY_VOL_DOWN) ? -1 : +1);
+        }
+        return;
+    }
+
+    // 其余操作仅响应首帧，忽略长按连发
+    if (ev.isRepeat) {
+        return;
+    }
+
+    switch (ev.key) {
+        case ir_nec::KEY_POWER:
+            lcdSetBacklight(!lcdIsBacklightOn());
+            break;
+
+        case ir_nec::KEY_LEFT:
+            switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + PAGE_COUNT - 1U) % PAGE_COUNT), now);
+            break;
+
+        case ir_nec::KEY_RIGHT:
+            switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1U) % PAGE_COUNT), now);
+            break;
+
+        case ir_nec::KEY_1: switchToPage(PAGE_SYSMON,   now); break;
+        case ir_nec::KEY_2: switchToPage(PAGE_MEDIA,    now); break;
+        case ir_nec::KEY_3: switchToPage(PAGE_AQUARIUM, now); break;
+        case ir_nec::KEY_4: switchToPage(PAGE_CLOCK,    now); break;
+        case ir_nec::KEY_5: switchToPage(PAGE_MARKETS,  now); break;
+        case ir_nec::KEY_6: switchToPage(PAGE_ENV,      now); break;
+        case ir_nec::KEY_7: switchToPage(PAGE_IR,       now); break;
+
+        case ir_nec::KEY_PLAY:
+            if (g_app.page == PAGE_AQUARIUM) {
+                aquariumFeed();
+            } else if (g_app.page == PAGE_CLOCK) {
+                clockWeatherCycleSeason();
+                g_app.uiDirtyStatic = true;
+                g_app.weatherDirty  = true;
+            } else if (g_app.page == PAGE_MARKETS) {
+                marketsToggleRange();
+                g_app.marketsDirty = true;
+            } else if (g_app.page == PAGE_ENV) {
+                envUiCycleTrendChannel();
+                g_app.envDirty = true;
+            } else if (g_app.page == PAGE_SYSMON) {
+                sysmonResetPeaks();
+                g_app.statsDirty = true;
+            }
+            break;
+
+        case ir_nec::KEY_UP:
+            if (g_app.page == PAGE_AQUARIUM) {
+                aquariumFeedAt(90);
+            } else if (g_app.page == PAGE_CLOCK) {
+                clockWeatherCycleSeason();
+                g_app.uiDirtyStatic = true;
+                g_app.weatherDirty  = true;
+            } else if (g_app.page == PAGE_MARKETS) {
+                marketsToggleRange();
+                g_app.marketsDirty = true;
+            } else if (g_app.page == PAGE_ENV) {
+                envUiCycleTrendChannel();
+                g_app.envDirty = true;
+            }
+            break;
+
+        case ir_nec::KEY_DOWN:
+            if (g_app.page == PAGE_AQUARIUM) {
+                aquariumFeedAt(230);
+            } else if (g_app.page == PAGE_CLOCK) {
+                clockWeatherCycleSeason();
+                g_app.uiDirtyStatic = true;
+                g_app.weatherDirty  = true;
+            } else if (g_app.page == PAGE_MARKETS) {
+                marketsToggleRange();
+                g_app.marketsDirty = true;
+            } else if (g_app.page == PAGE_ENV) {
+                envUiToggleDiagMode();
+                g_app.envDirty = true;
+            }
+            break;
+
+        case ir_nec::KEY_ALIENTEK:
+        case ir_nec::KEY_0:
+            if (g_app.page == PAGE_ENV) {
+                envUiToggleDiagMode();
+                g_app.envDirty = true;
+            } else if (g_app.page == PAGE_CLOCK) {
+                clockWeatherCycleSeason();
+                g_app.uiDirtyStatic = true;
+                g_app.weatherDirty  = true;
+            } else if (g_app.page == PAGE_AQUARIUM) {
+                aquariumFeed();
+            }
+            break;
+
+        case ir_nec::KEY_DELETE:
+            if (g_app.page == PAGE_SYSMON) {
+                sysmonResetPeaks();
+                g_app.statsDirty = true;
+            } else if (g_app.page == PAGE_IR) {
+                irTestClear();
+                irReceiverResetStats();
+                g_app.irDirty = true;
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+// ===================== 4. 主入口 =====================
+void setup() {
+    pinMode(PIN_LED_RED, OUTPUT);
+    pinMode(PIN_LED_GREEN, OUTPUT);
+    digitalWrite(PIN_LED_RED, HIGH);  // 红灯常灭
+    digitalWrite(PIN_LED_GREEN, LOW); // 绿灯点亮
+
+    Serial.begin(115200);
+    Serial1.begin(115200);
+
+    (void)lcdInit();
+    touchInit();
+    sysmonInit();
+    mediaUiInit();
+    aquariumInit();
+    clockWeatherInit();
+    marketsInit();
+    envUiInit();
+    irTestInit();
+    g_scd40.init(millis());
+    irReceiverInit();
+
+    pinMode(PIN_KEY0, INPUT_PULLUP);
+    pinMode(PIN_KEY1, INPUT_PULLUP);
+    pinMode(PIN_WKUP, INPUT_PULLDOWN);
+
+    // 默认进入页面 1：Windows PC 实时系统监控
+    g_app.page = PAGE_SYSMON;
+    sysmonDrawStatic(false, g_app.themeIdx);
+    mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+    g_app.uiDirtyStatic = false;
+}
+
+void loop() {
+    static uint32_t lastKeyMs       = 0;
+    static uint32_t lastAqFrameMs   = 0;
+    // MCU 自身 CPU/RAM/Flash 统计窗口 (每 500ms 刷新一次底部条)
+    static uint32_t mcuWinStartUs   = 0;
+    static uint32_t mcuBusyUs       = 0;
+    static McuStats mcuStats        = { 0, 0, 0 };
+    // WK_UP 边沿触发 + 防抖状态机（按住不放绝不连发，松手后才允许下一次翻页）
+    static bool     wkupStableHigh  = false;
+    static bool     wkupLastRaw     = false;
+    static uint32_t wkupChangeMs    = 0;
+    // 页面 3 KEY0 喂食边沿触发 + 防抖状态机
+    static bool     k0FeedStableLow = false;
+    static bool     k0FeedLastRaw   = false;
+    static uint32_t k0FeedChangeMs  = 0;
+    // 页面 6 KEY0/KEY1 边沿触发 + 防抖状态机
+    static bool     k0EnvStableLow  = false;
+    static bool     k0EnvLastRaw    = false;
+    static uint32_t k0EnvChangeMs   = 0;
+    static bool     k1EnvStableLow  = false;
+    static bool     k1EnvLastRaw    = false;
+    static uint32_t k1EnvChangeMs   = 0;
+    static uint32_t lastEnvUiTickMs = 0;
+    // 页面 7 KEY0/KEY1 边沿触发 + 防抖状态机
+    static bool     k0IrStableLow   = false;
+    static bool     k0IrLastRaw     = false;
+    static uint32_t k0IrChangeMs    = 0;
+    static bool     k1IrStableLow   = false;
+    static bool     k1IrLastRaw     = false;
+    static uint32_t k1IrChangeMs    = 0;
+    static uint32_t lastIrUiTickMs  = 0;
+
+    uint32_t loopStartUs = micros();
+    uint32_t now = millis();
+    if (mcuWinStartUs == 0) {
+        mcuWinStartUs = loopStartUs;
+        mcuStats.ramPct   = mcuMeasureRamPct();
+        mcuStats.flashPct = mcuMeasureFlashPct();
+        mcuBarUpdate(mcuStats);
+    }
+
+    // 1. 双通道非阻塞解析二进制帧
+    pollTransport(Serial, g_usbParser);
+    pollTransport(Serial1, g_uartParser);
+
+    // 1.5 本地环境传感器全页独立后台采集（不依赖 PC 与当前页面）
+    if (g_scd40.poll(now)) {
+        g_app.envDirty = true;
+    }
+
+    // 1.6 板载红外遥控非阻塞消费（TIM5_CH2 中断捕获，脱离 PC 独立可用）
+    ir_nec::IrEvent irEv;
+    while (irReceiverPop(irEv)) {
+        handleIrEvent(irEv, now);
+    }
+
+    // 2. 在线超时检测（> 10s 无有效 PC 帧自动切 WAIT）
+    if (g_app.online && (now - g_app.lastCommMs > ps_proto::OFFLINE_MS)) {
+        g_app.online = false;
+        g_app.statsDirty = true;
+        g_app.mediaDirty = true;
+        g_app.envDirty = true;
+    }
+
+    // 3. 绿灯亮 50ms、灭 1000ms 循环代表程序运行；红灯(DS0)平时常灭，收到红外时亮 25ms
+    if (g_irRedLedActive && ((uint32_t)(now - g_irRedLedStartMs) < 25UL)) {
+        digitalWrite(PIN_LED_RED, LOW);
+    } else {
+        g_irRedLedActive = false;
+        digitalWrite(PIN_LED_RED, HIGH);
+    }
+    uint32_t ledPhase = now % 1050UL;
+    digitalWrite(PIN_LED_GREEN, (ledPhase < 50UL) ? LOW : HIGH);
+
+    // 4. 按键交互
+    //    - WK_UP : 30ms 防抖 + 上升沿单次触发向后翻页（长按不持续切换）
+    //    - KEY0  : 页面 1 禁用；页面 2 减少音量 (160ms 步进，支持长按微调音量)
+    //    - KEY1  : 页面 1 禁用；页面 2 增加音量 (160ms 步进，支持长按微调音量)
+    //    - RESET : 硬件强制重启
+    bool wkupRaw = (digitalRead(PIN_WKUP) == HIGH);
+    if (wkupRaw != wkupLastRaw) {
+        wkupLastRaw = wkupRaw;
+        wkupChangeMs = now;
+    }
+    if ((now - wkupChangeMs >= 30UL) && (wkupRaw != wkupStableHigh)) {
+        wkupStableHigh = wkupRaw;
+        if (wkupStableHigh) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+                touchReset(now);
+            } else {
+                // 仅在确认的按下上升沿触发一次翻页
+                switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1) % PAGE_COUNT), now);
+            }
+        }
+    }
+
+    if (g_app.page == PAGE_MEDIA && (now - lastKeyMs >= 160UL)) {
+        if (digitalRead(PIN_KEY0) == LOW) {
+            lastKeyMs = now;
+            adjustVolumeByStep(-1);
+        } else if (digitalRead(PIN_KEY1) == LOW) {
+            lastKeyMs = now;
+            adjustVolumeByStep(+1);
+        }
+    } else if (g_app.page == PAGE_AQUARIUM) {
+        // 页面 3：KEY0 边沿防抖触发喂食
+        bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+        if (k0Low != k0FeedLastRaw) {
+            k0FeedLastRaw = k0Low;
+            k0FeedChangeMs = now;
+        }
+        if ((now - k0FeedChangeMs >= 30UL) && (k0Low != k0FeedStableLow)) {
+            k0FeedStableLow = k0Low;
+            if (k0FeedStableLow) {
+                aquariumFeed();
+            }
+        }
+
+        // 页面 3：触屏点击喂食（内置防误触、按压/抬手防抖、350ms 冷却与切页保护）
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            aquariumFeedAt(tapX);
+        }
+    } else if (g_app.page == PAGE_CLOCK) {
+        // 页面 4：触屏点击切换四季主题配色
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+            } else {
+                clockWeatherCycleSeason();
+                g_app.uiDirtyStatic = true;
+                g_app.weatherDirty = true;
+            }
+        }
+    } else if (g_app.page == PAGE_MARKETS) {
+        // 页面 5：触屏点击切换日内(1D) / 年线(1Y)视图
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+            } else {
+                marketsToggleRange();
+                g_app.marketsDirty = true;
+            }
+        }
+    } else if (g_app.page == PAGE_ENV) {
+        // 页面 6：KEY0 切换趋势通道 (CO2/TEMP/RH)，KEY1 切换诊断视图
+        bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+        if (k0Low != k0EnvLastRaw) {
+            k0EnvLastRaw = k0Low;
+            k0EnvChangeMs = now;
+        }
+        if ((now - k0EnvChangeMs >= 30UL) && (k0Low != k0EnvStableLow)) {
+            k0EnvStableLow = k0Low;
+            if (k0EnvStableLow) {
+                envUiCycleTrendChannel();
+                g_app.envDirty = true;
+            }
+        }
+
+        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
+        if (k1Low != k1EnvLastRaw) {
+            k1EnvLastRaw = k1Low;
+            k1EnvChangeMs = now;
+        }
+        if ((now - k1EnvChangeMs >= 30UL) && (k1Low != k1EnvStableLow)) {
+            k1EnvStableLow = k1Low;
+            if (k1EnvStableLow) {
+                envUiToggleDiagMode();
+                g_app.envDirty = true;
+            }
+        }
+    } else if (g_app.page == PAGE_IR) {
+        // 页面 7：KEY0 / 触屏切换 CAPTURE/LIVE 模式，KEY1 清空历史与计数
+        bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+        if (k0Low != k0IrLastRaw) {
+            k0IrLastRaw = k0Low;
+            k0IrChangeMs = now;
+        }
+        if ((now - k0IrChangeMs >= 30UL) && (k0Low != k0IrStableLow)) {
+            k0IrStableLow = k0Low;
+            if (k0IrStableLow) {
+                irTestToggleCaptureMode();
+                g_app.irDirty = true;
+            }
+        }
+
+        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
+        if (k1Low != k1IrLastRaw) {
+            k1IrLastRaw = k1Low;
+            k1IrChangeMs = now;
+        }
+        if ((now - k1IrChangeMs >= 30UL) && (k1Low != k1IrStableLow)) {
+            k1IrStableLow = k1Low;
+            if (k1IrStableLow) {
+                irTestClear();
+                irReceiverResetStats();
+                g_app.irDirty = true;
+            }
+        }
+
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+            } else {
+                irTestToggleCaptureMode();
+                g_app.irDirty = true;
+            }
+        }
+    }
+
+    // 5. 页面刷新
+    bool didWork = false;
+    if (g_app.page == PAGE_SYSMON) {
+        if (g_app.uiDirtyStatic) {
+            sysmonDrawStatic(g_app.online, g_app.themeIdx);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.statsDirty = true;
+            didWork = true;
+        }
+        if (g_app.statsDirty) {
+            sysmonUpdate(g_app.stats, g_app.online, g_app.themeIdx);
+            g_app.statsDirty = false;
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_MEDIA) {
+        if (g_app.uiDirtyStatic) {
+            mediaUiDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.mediaDirty = true;
+            didWork = true;
+        }
+        if (g_app.mediaDirty) {
+            mediaUiUpdate(g_app.media, g_app.online);
+            g_app.mediaDirty = false;
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_AQUARIUM) {
+        if (g_app.uiDirtyStatic) {
+            aquariumDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            lastAqFrameMs = 0;
+            didWork = true;
+        }
+        if (now - lastAqFrameMs >= 40UL) { // 25 FPS 丝滑游动动画
+            lastAqFrameMs = now;
+            aquariumTick(now, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_CLOCK) {
+        static uint32_t lastClockAnimMs = 0;
+        if (g_app.uiDirtyStatic) {
+            clockWeatherDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.weatherDirty = true;
+            lastClockAnimMs = 0;
+            didWork = true;
+        }
+        if (g_app.weatherDirty || (now - lastClockAnimMs >= 280UL)) {
+            lastClockAnimMs = now;
+            clockWeatherUpdate(g_app.weather, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second, now);
+            g_app.weatherDirty = false;
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_MARKETS) {
+        if (g_app.uiDirtyStatic) {
+            marketsDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.marketsDirty = true;
+            didWork = true;
+        }
+        if (g_app.marketsDirty) {
+            marketsUpdate(g_app.markets, g_app.markets1y, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+            g_app.marketsDirty = false;
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_ENV) {
+        if (g_app.uiDirtyStatic) {
+            envUiDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.envDirty = true;
+            lastEnvUiTickMs = 0;
+            didWork = true;
+        }
+        if (g_app.envDirty || (now - lastEnvUiTickMs >= 1000UL)) {
+            lastEnvUiTickMs = now;
+            envUiUpdate(g_scd40.core(), g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second, now);
+            g_app.envDirty = false;
+            didWork = true;
+        }
+    } else if (g_app.page == PAGE_IR) {
+        if (g_app.uiDirtyStatic) {
+            irTestDrawStatic(g_app.online);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            g_app.irDirty = true;
+            lastIrUiTickMs = 0;
+            didWork = true;
+        }
+        if (g_app.irDirty || (now - lastIrUiTickMs >= 250UL)) {
+            lastIrUiTickMs = now;
+            irTestUpdate(irReceiverStats(), irReceiverPinLevel(), g_app.online, now);
+            g_app.irDirty = false;
+            didWork = true;
+        }
+    }
+
+    // 6. 统计单片机自身 CPU 活跃耗时，并每 500ms 刷新底部 MCU 监控图形条
+    uint32_t loopEndUs = micros();
+    if (didWork) {
+        mcuBusyUs += (loopEndUs - loopStartUs);
+    }
+    uint32_t winElapsedUs = loopEndUs - mcuWinStartUs;
+    if (winElapsedUs >= 500000UL) {
+        uint32_t cpu = (mcuBusyUs * 100UL) / winElapsedUs;
+        if (cpu > 100UL) cpu = 100UL;
+        mcuStats.cpuPct   = (uint8_t)cpu;
+        mcuStats.ramPct   = mcuMeasureRamPct();
+        mcuStats.flashPct = mcuMeasureFlashPct();
+        mcuBarUpdate(mcuStats);
+        mcuBusyUs = 0;
+        mcuWinStartUs = micros();
+    }
+}
