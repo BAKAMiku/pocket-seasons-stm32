@@ -124,15 +124,16 @@ void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount) {
     // 竖向分隔线 + 键位指导区 (x=175..285) + 右下角分页标识 (x=291..318)
     lcdDrawVLine(171, 226, 13, COL_BORDER);
 
-    const char* keyHint = "WK:NEXT IR:1-7";
+    const char* keyHint = "WK:NEXT IR:1-8";
     switch (pageIdx) {
         case 0: keyHint = "K0/TAP:FED WK:PG"; break;
-        case 1: keyHint = "WK:PG IR:1-7/DEL"; break;
+        case 1: keyHint = "WK:PG IR:1-8/DEL"; break;
         case 2: keyHint = "K0/1:VOL WK:NEXT"; break;
         case 3: keyHint = "TAP/OK:THM WK:PG"; break;
         case 4: keyHint = "TAP/OK:1Y  WK:PG"; break;
         case 5: keyHint = "K0:CH K1:DIAG WK"; break;
         case 6: keyHint = "TAP:TANK K0/1 WK"; break;
+        case 7: keyHint = "PLAY:GO/P K1:RST"; break;
         default: break;
     }
     lcdDrawText(175, 229, keyHint, COLOR_WHITE, COL_BAR_BG, 1, 18);

@@ -29,6 +29,7 @@
 #include "ui_media.h"
 #include "ui_sysmon.h"
 #include "ui_tank_battle.h"
+#include "ui_tetris.h"
 
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
@@ -50,7 +51,8 @@ enum UiPage : uint8_t {
     PAGE_MARKETS  = 4, // 页面 5：全球金融行情看板（A50/QQQ/DJI/BTC/ETH/USDCNY）
     PAGE_ENV      = 5, // 页面 6：室内空气监测（SCD40 CO2 + 温湿度，独立于 PC 运行）
     PAGE_IR       = 6, // 页面 7：红外遥控测试页（PA1 / TIM5_CH2 NEC 码值与按键显示）
-    PAGE_COUNT    = 7
+    PAGE_TETRIS   = 7, // 页面 8：俄罗斯方块（NEC 红外遥控 + 局部脏矩形低 CPU 渲染）
+    PAGE_COUNT    = 8
 };
 
 struct AppState {
@@ -343,6 +345,9 @@ static void pollTransport(Stream& port, ps_proto::FrameParser& parser) {
 
 static void switchToPage(UiPage nextPage, uint32_t now) {
     if (nextPage >= PAGE_COUNT) return;
+    if (g_app.page == PAGE_TETRIS && nextPage != PAGE_TETRIS) {
+        tetrisOnLeavePage();
+    }
     g_app.page          = nextPage;
     g_app.irGameActive  = false;
     g_app.uiDirtyStatic = true;
@@ -402,11 +407,51 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
         return;
     }
 
-    // 音量键支持按住连发（150ms 节流）
+    // 电源与音量键在非坦克大战/非 CAPTURE 页面全局生效
+    if (ev.key == ir_nec::KEY_POWER) {
+        if (!ev.isRepeat) {
+            lcdSetBacklight(!lcdIsBacklightOn());
+        }
+        return;
+    }
     if (ev.key == ir_nec::KEY_VOL_DOWN || ev.key == ir_nec::KEY_VOL_UP) {
         if (g_irVolThrottle.shouldTrigger(ev, true, 150UL)) {
             adjustVolumeByStep((ev.key == ir_nec::KEY_VOL_DOWN) ? -1 : +1);
         }
+        return;
+    }
+
+    // 数字键 1..7 直接切页（P8 俄罗斯方块下 KEY_8 用于硬降；其他页 KEY_8 切往 P8）
+    if (!ev.isRepeat) {
+        switch (ev.key) {
+            case ir_nec::KEY_1: switchToPage(PAGE_AQUARIUM, now); return;
+            case ir_nec::KEY_2: switchToPage(PAGE_SYSMON,   now); return;
+            case ir_nec::KEY_3: switchToPage(PAGE_MEDIA,    now); return;
+            case ir_nec::KEY_4: switchToPage(PAGE_CLOCK,    now); return;
+            case ir_nec::KEY_5: switchToPage(PAGE_MARKETS,  now); return;
+            case ir_nec::KEY_6: switchToPage(PAGE_ENV,      now); return;
+            case ir_nec::KEY_7: switchToPage(PAGE_IR,       now); return;
+            case ir_nec::KEY_8:
+                if (g_app.page != PAGE_TETRIS) {
+                    switchToPage(PAGE_TETRIS, now);
+                    return;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    // 页面 8（俄罗斯方块）：已开局时接管左右方向键；其余控制键（UP/DOWN/PLAY/BACK/8/0/DEL）由游戏处理
+    if (g_app.page == PAGE_TETRIS) {
+        if ((ev.key == ir_nec::KEY_LEFT || ev.key == ir_nec::KEY_RIGHT) && !tetrisHandlesNavKeys()) {
+            if (!ev.isRepeat) {
+                int8_t step = (ev.key == ir_nec::KEY_LEFT) ? -1 : +1;
+                switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + PAGE_COUNT + step) % PAGE_COUNT), now);
+            }
+            return;
+        }
+        tetrisOnIr(ev, now);
         return;
     }
 
@@ -416,10 +461,6 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
     }
 
     switch (ev.key) {
-        case ir_nec::KEY_POWER:
-            lcdSetBacklight(!lcdIsBacklightOn());
-            break;
-
         case ir_nec::KEY_LEFT:
             switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + PAGE_COUNT - 1U) % PAGE_COUNT), now);
             break;
@@ -427,14 +468,6 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
         case ir_nec::KEY_RIGHT:
             switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1U) % PAGE_COUNT), now);
             break;
-
-        case ir_nec::KEY_1: switchToPage(PAGE_AQUARIUM, now); break;
-        case ir_nec::KEY_2: switchToPage(PAGE_SYSMON,   now); break;
-        case ir_nec::KEY_3: switchToPage(PAGE_MEDIA,    now); break;
-        case ir_nec::KEY_4: switchToPage(PAGE_CLOCK,    now); break;
-        case ir_nec::KEY_5: switchToPage(PAGE_MARKETS,  now); break;
-        case ir_nec::KEY_6: switchToPage(PAGE_ENV,      now); break;
-        case ir_nec::KEY_7: switchToPage(PAGE_IR,       now); break;
 
         case ir_nec::KEY_PLAY:
             if (g_app.page == PAGE_AQUARIUM) {
@@ -537,6 +570,7 @@ void setup() {
     envUiInit();
     irTestInit();
     tankBattleInit();
+    tetrisInit();
     g_scd40.init(millis());
     irReceiverInit();
 
@@ -582,6 +616,13 @@ void loop() {
     static bool     k1IrLastRaw     = false;
     static uint32_t k1IrChangeMs    = 0;
     static uint32_t lastIrUiTickMs  = 0;
+    // 页面 8 KEY0/KEY1 边沿触发 + 防抖状态机
+    static bool     k0TetStableLow  = false;
+    static bool     k0TetLastRaw    = false;
+    static uint32_t k0TetChangeMs   = 0;
+    static bool     k1TetStableLow  = false;
+    static bool     k1TetLastRaw    = false;
+    static uint32_t k1TetChangeMs   = 0;
 
     uint32_t loopStartUs = micros();
     uint32_t now = millis();
@@ -780,6 +821,40 @@ void loop() {
                 touchReset(now);
             }
         }
+    } else if (g_app.page == PAGE_TETRIS) {
+        // 页面 8：KEY0 开始/暂停/继续，KEY1 重开，触屏点击控制
+        bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+        if (k0Low != k0TetLastRaw) {
+            k0TetLastRaw = k0Low;
+            k0TetChangeMs = now;
+        }
+        if ((now - k0TetChangeMs >= 30UL) && (k0Low != k0TetStableLow)) {
+            k0TetStableLow = k0Low;
+            if (k0TetStableLow) {
+                tetrisOnBoardKey0(now);
+            }
+        }
+
+        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
+        if (k1Low != k1TetLastRaw) {
+            k1TetLastRaw = k1Low;
+            k1TetChangeMs = now;
+        }
+        if ((now - k1TetChangeMs >= 30UL) && (k1Low != k1TetStableLow)) {
+            k1TetStableLow = k1Low;
+            if (k1TetStableLow) {
+                tetrisOnBoardKey1(now);
+            }
+        }
+
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+            } else {
+                tetrisOnTouch(tapX, tapY, now);
+            }
+        }
     }
 
     // 5. 页面刷新
@@ -901,6 +976,17 @@ void loop() {
                 g_app.irDirty = false;
                 didWork = true;
             }
+        }
+    } else if (g_app.page == PAGE_TETRIS) {
+        if (g_app.uiDirtyStatic) {
+            tetrisDrawStatic();
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarUpdate(mcuStats);
+            g_app.uiDirtyStatic = false;
+            didWork = true;
+        }
+        if (tetrisTick(now)) {
+            didWork = true;
         }
     }
 
