@@ -191,20 +191,20 @@ static void drawRightPanelStatic() {
     // 按键指南卡
     lcdFillRect(224, 80, 92, 108, CARD_BG);
     lcdDrawRect(224, 80, 92, 108, CARD_BORDER);
-    lcdDrawText(246, 84, "CONTROLS", COLOR_CYAN, CARD_BG, 1, 8);
+    lcdDrawText(246, 84, "CONTROLS", COLOR_CYAN, CARD_BG, 1, 0);
     lcdDrawHLine(229, 94, 82, CARD_BORDER);
-    lcdDrawText(229, 98,  "PLAY: GO/P",  COL_MINT,     CARD_BG, 1, 12);
-    lcdDrawText(229, 110, "U/D:  MOVE",  COLOR_WHITE,  CARD_BG, 1, 12);
-    lcdDrawText(229, 122, "RGT:  ROT",   COLOR_WHITE,  CARD_BG, 1, 12);
-    lcdDrawText(229, 134, "LFT:  SOFT",  COLOR_WHITE,  CARD_BG, 1, 12);
-    lcdDrawText(229, 146, "BCK/8:DROP",  COLOR_YELLOW, CARD_BG, 1, 12);
-    lcdDrawText(229, 158, "DEL:  RST",   COL_CORAL,    CARD_BG, 1, 12);
-    lcdDrawText(229, 172, "K0:P  K1:R",  COL_MUTED,    CARD_BG, 1, 12);
+    lcdDrawText(229, 98,  "PLAY: GO/P",  COL_MINT,     CARD_BG, 1, 0);
+    lcdDrawText(229, 110, "U/D:  MOVE",  COLOR_WHITE,  CARD_BG, 1, 0);
+    lcdDrawText(229, 122, "RGT:  ROT",   COLOR_WHITE,  CARD_BG, 1, 0);
+    lcdDrawText(229, 134, "LFT:  SOFT",  COLOR_WHITE,  CARD_BG, 1, 0);
+    lcdDrawText(229, 146, "BCK/8:DROP",  COLOR_YELLOW, CARD_BG, 1, 0);
+    lcdDrawText(229, 158, "DEL:  RST",   COL_CORAL,    CARD_BG, 1, 0);
+    lcdDrawText(229, 172, "K0:P  K1:R",  COL_MUTED,    CARD_BG, 1, 0);
 
     // 底部双触控按钮: PLAY/PAUSE & NEW
     lcdFillRect(272, 194, 44, 24, CARD_BG);
     lcdDrawRect(272, 194, 44, 24, COL_CORAL);
-    lcdDrawText(285, 202, "NEW", COL_CORAL, CARD_BG, 1, 4);
+    lcdDrawText(285, 202, "NEW", COL_CORAL, CARD_BG, 1, 0);
 }
 
 static void drawPlayfieldFrame() {
@@ -237,7 +237,7 @@ static void updateHudDynamic() {
         s_lastBest = hi;
         uint32_t disp = (hi > 999999UL) ? 999999UL : hi;
         snprintf(buf, sizeof(buf), "%06lu", (unsigned long)disp);
-        lcdDrawText(15, 91, buf, COLOR_YELLOW, CARD_BG, 1, 8);
+        lcdDrawText(33, 91, buf, COLOR_YELLOW, CARD_BG, 1, 6);
     }
 
     if (ln != s_lastLines) {
@@ -289,42 +289,50 @@ static void updateHudDynamic() {
             btn   = "RETRY";
         }
 
-        // 左侧状态徽章
+        // 左侧状态徽章（背景已整块填充，maxCols=0 避免空格越界擦除边框）
         lcdFillRect(5, 195, 92, 23, CARD_BG);
         lcdDrawRect(5, 195, 92, 23, col);
         uint16_t tw = (uint16_t)(strlen(label) * 6U);
         uint16_t tx = (uint16_t)(5U + (92U - tw) / 2U);
-        lcdDrawText(tx, 203, label, col, CARD_BG, 1, 12);
+        lcdDrawText(tx, 203, label, col, CARD_BG, 1, 0);
 
-        // 右下角 PLAY/PAUSE 触控按钮
+        // 右下角 PLAY/PAUSE 触控按钮（背景已整块填充，maxCols=0 避免擦除右侧 NEW 按钮边框）
         lcdFillRect(224, 194, 44, 24, CARD_BG);
         lcdDrawRect(224, 194, 44, 24, col);
         uint16_t bw = (uint16_t)(strlen(btn) * 6U);
         uint16_t bx = (uint16_t)(224U + (44U - bw) / 2U);
-        lcdDrawText(bx, 202, btn, col, CARD_BG, 1, 6);
+        lcdDrawText(bx, 202, btn, col, CARD_BG, 1, 0);
     }
 }
 
 static void drawOverlayBanner(const char* title, const char* sub1, const char* sub2, uint16_t accent) {
-    lcdFillRect(68, 72, 184, 78, 0x0842);
-    lcdDrawRect(68, 72, 184, 78, accent);
-    lcdDrawRect(70, 74, 180, 74, CARD_BORDER);
+    constexpr uint16_t OX = 80;
+    constexpr uint16_t OY = 72;
+    constexpr uint16_t OW = 160;
+    constexpr uint16_t OH = 78;
+    constexpr uint16_t INNER_X = OX + 4;
+    constexpr uint16_t INNER_W = OW - 8; // 152 px (fits up to 25 chars at scale=1)
 
+    lcdFillRect(OX, OY, OW, OH, 0x0842);
+    lcdDrawRect(OX, OY, OW, OH, accent);
+    lcdDrawRect(OX + 2, OY + 2, OW - 4, OH - 4, CARD_BORDER);
+
+    // 重要：背景已完整填充，必须传 maxCols=0，否则 scale=2 时空格填充会越界到 LCD 右侧形成黑色横条带
     size_t tlen = strlen(title);
     uint8_t scale = (tlen <= 9U) ? 2U : 1U;
     uint16_t tw = (uint16_t)(tlen * 6U * scale);
-    uint16_t tx = (tw < 176U) ? (uint16_t)(72U + (176U - tw) / 2U) : 74U;
-    lcdDrawText(tx, 84, title, accent, 0x0842, scale, 24);
+    uint16_t tx = (tw < INNER_W) ? (uint16_t)(INNER_X + (INNER_W - tw) / 2U) : INNER_X;
+    lcdDrawText(tx, OY + 12, title, accent, 0x0842, scale, 0);
 
     if (sub1 && sub1[0]) {
         uint16_t w1 = (uint16_t)(strlen(sub1) * 6U);
-        uint16_t x1 = (w1 < 176U) ? (uint16_t)(72U + (176U - w1) / 2U) : 74U;
-        lcdDrawText(x1, 112, sub1, COLOR_WHITE, 0x0842, 1, 28);
+        uint16_t x1 = (w1 < INNER_W) ? (uint16_t)(INNER_X + (INNER_W - w1) / 2U) : INNER_X;
+        lcdDrawText(x1, OY + 40, sub1, COLOR_WHITE, 0x0842, 1, 0);
     }
     if (sub2 && sub2[0]) {
         uint16_t w2 = (uint16_t)(strlen(sub2) * 6U);
-        uint16_t x2 = (w2 < 176U) ? (uint16_t)(72U + (176U - w2) / 2U) : 74U;
-        lcdDrawText(x2, 128, sub2, COL_MUTED, 0x0842, 1, 28);
+        uint16_t x2 = (w2 < INNER_W) ? (uint16_t)(INNER_X + (INNER_W - w2) / 2U) : INNER_X;
+        lcdDrawText(x2, OY + 56, sub2, COL_MUTED, 0x0842, 1, 0);
     }
     s_overlayVisible = true;
 }
