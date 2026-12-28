@@ -2,7 +2,7 @@
  * 正点原子 MiniSTM32 (320x240 ILI9341) — 页面 3：赛博鱼缸 (CYBER AQUARIUM v2.3 分带帧缓冲版)
  *
  * 特性：
- *   - 302x32 (19.3KB) 水平分带帧缓冲真图层叠加，动物重叠 100% 零黑块、零残影、零闪烁
+ *   - 302x8 (4.8KB) 水平分带帧缓冲真图层叠加，动物重叠 100% 零黑块、零残影、零闪烁
  *   - 丰富生态：
  *       * 4 条原尺寸霓虹小鱼 (21x12)
  *       * 2 条 4 倍面积大型赛博鱼 (42x24：赛博锦鲤 + 霓虹蓝吊大鱼)
@@ -48,7 +48,7 @@ constexpr int16_t VIEW_X   = 9;
 constexpr int16_t VIEW_Y   = 46;
 constexpr int16_t VIEW_W   = 302;
 constexpr int16_t VIEW_H   = 158; // y=46..203
-constexpr int16_t STRIP_H  = 32;  // 19,328 Bytes SRAM
+constexpr int16_t STRIP_H  = 8;   // 4,832 Bytes SRAM
 
 static uint16_t s_stripBuf[VIEW_W * STRIP_H];
 static int16_t  s_curStripY0 = 0;
