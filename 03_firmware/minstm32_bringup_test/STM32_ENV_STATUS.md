@@ -42,6 +42,10 @@
    - **阶段 2 接入无线桥后**：若 P4 跳帽断开 CH340，则需恢复维护位置（断电隔离外设、拔桥接线、插回跳帽）或使用 ST-Link SWD 烧录。
 4. **HSE 8 MHz 系统时钟覆写**：
    - 已在 [src/sys_clock.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/sys_clock.cpp) 覆写 `SystemClock_Config()` 为外部 8 MHz HSE → 72 MHz SYSCLK + 48 MHz 精准 USB 时钟。
+5. **串口烧录后若 `COM3` 暂未应答**：
+   - `stm32flash` 收尾序列 `dtr,rts,-dtr` 会将 `RTS` 置 1、`DTR` 置 0；如需紧接着用脚本读诊断，可在打开串口后执行一次 `ser.rts = True; time.sleep(0.1); ser.rts = False` 释放复位再握手。
+6. **游戏开发遥控器握持确认铁律**：
+   - 开发任何支持红外遥控的游戏页面前，**必须先与用户确认遥控器是竖直拿取还是横置（例如左旋 90° 横握）**，再确定方向与动作键位映射。
 
 ---
 
@@ -61,18 +65,20 @@
 
 ---
 
-## 4. 当前固件、Git 与 PC 伴侣端实况（实机运行 `v2.9.1` / 协议上报 `FW v2.9.0`）
+## 4. 当前固件、Git 与 PC 伴侣端实况（实机运行 `v2.9.2` / 协议上报 `FW v2.9.0`）
 
-> **实机核验记录（2026-12-28）**：已通过 `minstm32_serial` (`COM3`) 烧录 `v2.9.1` 最新代码；板载红外 `PA1 (TIM5_CH2)` 修复 16 位 `65.535 ms` 溢出截断 `67.5 ms` NEC 帧的根因，实机全键测试 **`F=19, R=12, E=0, GLT=0, EDG=1309`**（100% 解码通过）；P7 顶部电池/发射状态横幅 + 点击进入**坦克大战**小游戏（左旋 90° 横握映射，`BACK`/`8` 开炮，实测 CPU ~1%）已烧录验证；第 6 页空板实测 `P5 (PC11/PC12)` **`0x50(EEP):ACK`**、**`0x62(SCD):NACK`**；`SERIAL_RX_BUFFER_SIZE=512` 与 `DEV_INFO` 重启即时补推已生效。  
-> **Git / GitHub 状态（2026-12-28）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；当前唯一长期分支 **`main`** 指向 **`bc35477`**（与 `origin/main` 同步），已打并推送里程碑标签 **`v2.9.1`**；旧分支 `feat/cyber-aquarium`、`坦克大战` 均已合入 `main` 并清理。日常遵循 GitHub Flow（新建英文 `feat/`/`fix/` 短命分支 → 实测 → 合回 `main` → 删分支）。
+> **实机核验记录（2026-12-28）**：已通过 `minstm32_serial` (`COM3`) 烧录最新 **8 页 UI** 固件（含 **P8 俄罗斯方块**，遥控器左旋 90° 横握：`UP→左移`、`DOWN→右移`、`RIGHT→旋转`、`LEFT→软降`、`BACK/8/0/ALIENTEK→硬降`、`PLAY→开始/暂停/继续/重开`、`DELETE→立即重开`）；主机端 `test_tetris_core`（4/4）、`test_ir_nec_replay`（6/6）、`test_env_core_replay`（7/7）与 Python `test_protocol`（3/3）全部通过；`read_ir_diag.py --port COM3` 握手正常（`PAGE : P1/8 | PA1=HIGH`）。板载红外 `PA1 (TIM5_CH2)` 32 位时间戳修复实机全键测试 **`F=19, R=12, E=0, GLT=0, EDG=1309`**；第 6 页空板实测 `P5 (PC11/PC12)` **`0x50(EEP):ACK`**、**`0x62(SCD):NACK`**；`SERIAL_RX_BUFFER_SIZE=512` 与 `DEV_INFO` 重启即时补推已生效。  
+> **Git / GitHub 状态（2026-12-28）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；当前唯一长期分支 **`main`**（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；`feat/tetris`、`feat/cyber-aquarium`、`坦克大战` 均已合入 `main` 并清理。日常遵循 GitHub Flow（新建英文 `feat/`/`fix/` 短命分支 → 实测 → 合回 `main` → 删分支）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
-- **当前源码与实机版本**：协议 `DEV_INFO` 上报 `FW v2.9.0`（Git 标签 `v2.9.1`）；**7 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6`，其中 P7 点击进入坦克大战子界面）
-- **本机构建资源实测**（`minstm32_serial`，含 `SERIAL_RX_BUFFER_SIZE=512` 与坦克大战）：
-  - **Flash（text + data）**：**`88,768 B`** / 262,144 B（`33.9%`）
-  - **静态 RAM（data + bss）**：**`28,944 B`** / 49,152 B（`58.9%`，剩余 **`20,208 B`** 供栈与堆）
+- **当前源码与实机版本**：协议 `DEV_INFO` 上报 `FW v2.9.0`；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
+- **本机构建资源实测**（`minstm32_serial`，含 `SERIAL_RX_BUFFER_SIZE=512`、坦克大战与俄罗斯方块）：
+  - **Flash（text + data）**：**`95,076 B`** / 262,144 B（`36.3%`）
+  - **静态 RAM（data + bss）**：**`29,444 B`** / 49,152 B（`59.9%`，剩余 **`19,708 B`** 供栈与堆）
 - **核心源码模块**：
-  - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：7 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、红外/诊断帧处理、SCD40 全页后台采集与 MCU 负载统计（仅在真实渲染/工作帧计入 `mcuBusyUs`）。
+  - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：8 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、红外/诊断帧处理、SCD40 全页后台采集与 MCU 负载统计（仅在真实渲染/工作帧计入 `mcuBusyUs`）。
+  - [src/tetris_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.h) / [src/tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.cpp)：平台无关俄罗斯方块核心引擎（`10×20` 棋盘、7-bag 随机、顺时针旋转 + 踢墙、幽灵落点、360 ms 锁定延迟、110 ms 消行闪白、计分/等级加速），配套 PC 单元测试 [test_host/test_tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_tetris_core.cpp)（4/4 通过）。
+  - [src/ui_tetris.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_tetris.h) / [src/ui_tetris.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_tetris.cpp)：页面 8 — 俄罗斯方块（`20×10` 快照差分局部脏矩形低 CPU 渲染、`NEXT` 居中预览、升级进度条、触控 `GO/PAUSE`/`NEW` 按钮、切离自动暂停；遥控器左旋 90° 横握：`UP→左移`、`DOWN→右移`、`RIGHT→旋转`、`LEFT→软降`、`BACK/8/0/ALIENTEK→硬降`、`PLAY→开始/暂停/继续/重开`、`DELETE→立即重开`）。
   - [src/ir_nec_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_nec_core.h) / [src/ir_nec_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_nec_core.cpp)：平台无关 NEC 解码状态机（含毛刺分离 `glitchCount`、`IrError` 原因与 `lastRawBits/lastLowUs/lastHighUs` 诊断），配套 PC 回放测试 [test_host/test_ir_nec_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_ir_nec_replay.cpp)（6/6 通过）。
   - [src/ir_receiver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_receiver.h) / [src/ir_receiver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_receiver.cpp)：`PA1 / TIM5_CH2` 硬件输入捕获（32 位 `1 us` 合成时间戳防 65.535 ms 溢出截断 + 96 点原始脉冲抓包缓冲）。
   - [src/ui_ir_test.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_ir_test.h) / [src/ui_ir_test.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_ir_test.cpp)：页面 7 — 红外遥控测试页（顶部电池/发射状态横幅、450 ms 实时脉冲灯、未知键 HEX 直显、80 ms 差量刷新；**点击屏幕进入坦克大战**）。
@@ -120,6 +126,6 @@ Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup
 
 1. **阶段 1（CO₂ 硬件验收）**：已购紫色无 LDO SCD40 模块（板载 `10 kΩ` 上拉，针序 `GND/VDD/SCL/SDA`）与 ZT102A 万用表；到货后复测 `P5` 电压/裸板功耗并接入 `VOUT1 (3.3V)` + `P5 (PC11/PC12)` 完成实机读数与通风对比验收。
 2. **板载红外遥控与坦克大战**：✅ 已完成（32 位 `TIM5` 时间戳修复实测 `F=19/R=12/E=0/GLT=0`、P7 电池/键位诊断 UI、`read_ir_diag.py` 抓包工具、P7 点击进入坦克大战，已合入 `main` 并打标签 `v2.9.1`）。
-3. **P8 俄罗斯方块（下一步）**：从 `main` 拉 `feat/tetris` 短命分支，新增 `PAGE_TETRIS = 7`（`PAGE_COUNT = 8`），支持遥控器操控与局部脏矩形低 CPU 渲染，验证后合入 `main`。
+3. **P8 俄罗斯方块**：✅ 已完成（`PAGE_TETRIS = 7`, `PAGE_COUNT = 8`，`tetris_core` 4/4 主机测试通过，20×10 局部脏矩形低 CPU 渲染，遥控器左旋 90° 横握映射，`COM3` 烧录验证通过并已合入 `main`）。
 4. **阶段 2（Wi-Fi）**：抽出 `pc_monitor.py` 传输层支持局域网 TLS/TCP 连接 ESP32-C3 无线串口桥；实测并增大 STM32 串口接收缓冲应对 603 B 切页突发；按需评估 `0x83` 环境上报。
 5. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。

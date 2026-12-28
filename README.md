@@ -16,6 +16,7 @@
    4. [03_firmware/minstm32_bringup_test/STM32_ENV_STATUS.md](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/STM32_ENV_STATUS.md)（本机编译/烧录环境与踩坑快照）
 2. **源码与实物优先原则**：涉及引脚归属（特别是 P4 跳帽与 P5 EEPROM 共线）和板卡版本，以 **V3.5 实物万用表实测** 与 **实机 `0x82` 版本回报**为准，不可仅凭 V3.3 原理图或旧文档推断。
 3. **忽略历史归档目录**：`_archive_esp32_pcb/` 仅存放已废弃的 ESP32-S3 定制 PCB、SPI 屏与 EC11 旧资料，不参与当前开发。
+4. **开发游戏 / 遥控器交互前的必确认规范**：**凡是开发支持红外遥控器操作的游戏或交互页面，动工前必须先向用户确认遥控器的握持朝向（竖直拿取还是横置，如左旋 90° 横握）及方向/动作键位映射，严禁自行假设。**
 
 ---
 
@@ -27,11 +28,11 @@
 - **插电 · 电脑离线**：本地空气页与鱼缸持续工作，电脑数据自动标记离线，CO₂ / 温湿度 / PM 照常采样更新。
 - **拔线移动**：内置电池与电源路径管理保障切换不断电不重启；熄屏休眠并暂停 PM 风扇，CO₂ 与温湿度继续更新，点亮即可查看。
 
-### 当前源码实况（Git 标签 `v2.9.1` / `main` @ `bc35477`，已烧录实机验证）
-- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **7 页 UI**（P1 赛博鱼缸 / P2 PC 系统监控 / P3 媒体控制 / P4 时钟天气 / P5 行情 `1D/1Y` / P6 室内空气监测 `PAGE_ENV=5` / P7 红外遥控测试 `PAGE_IR=6`，点击 P7 进入**坦克大战**小游戏）、板载 NEC 红外遥控（`PA1 / TIM5_CH2` 32 位时间戳防溢出截断，实机 `F=19/R=12/E=0/GLT=0`）、`CMD_GET_DIAG`/`CMD_IR_DIAG`/`CMD_IR_PULSES` 调试接口、底部 16 px MCU 资源条与 `SERIAL_RX_BUFFER_SIZE=512`。
-- **实测静态资源**：Flash `88,768 B / 256 KiB`（`33.9%`），静态 RAM `28,944 B / 48 KiB`（`58.9%`，剩余 `20,208 B` 供栈与堆）。
+### 当前源码实况（`main`，已烧录实机验证）
+- **固件工程**：`03_firmware/minstm32_bringup_test/`（PlatformIO + `framework-arduinoststm32`），已实现 **8 页 UI**（P1 赛博鱼缸 / P2 PC 系统监控 / P3 媒体控制 / P4 时钟天气 / P5 行情 `1D/1Y` / P6 室内空气监测 `PAGE_ENV=5` / P7 红外遥控测试 `PAGE_IR=6`，点击 P7 进入**坦克大战**小游戏 / P8 俄罗斯方块 `PAGE_TETRIS=7`，`PAGE_COUNT=8`，遥控器左旋 90° 横握操控 + 低 CPU 局部脏矩形渲染）、板载 NEC 红外遥控（`PA1 / TIM5_CH2` 32 位时间戳防溢出截断，实机 `F=19/R=12/E=0/GLT=0`）、`CMD_GET_DIAG`/`CMD_IR_DIAG`/`CMD_IR_PULSES` 调试接口、底部 16 px MCU 资源条与 `SERIAL_RX_BUFFER_SIZE=512`。
+- **实测静态资源**：Flash `95,076 B / 256 KiB`（`36.3%`），静态 RAM `29,444 B / 48 KiB`（`59.9%`，剩余 `19,708 B` 供栈与堆）。
 - **PC 伴侣端**：`04_pc_companion/pc_monitor.py`（配合 `data_feeds.py`、`protocol.py`、`read_ir_diag.py`），1 Hz 推送系统指标、按变化推送媒体与音量、定时拉取天气与行情、响应 `0x81` 控音及 `0x82 DEV_INFO` 重启即时补推。
-- **Git / GitHub 版本管理**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；唯一长期分支 `main` 指向 `bc35477`（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；旧分支 `feat/cyber-aquarium`、`坦克大战` 均已合入并清理。
+- **Git / GitHub 版本管理**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；唯一长期分支 `main`（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；`feat/tetris`、`feat/cyber-aquarium`、`坦克大战` 均已合入并清理。
 
 ---
 
@@ -69,7 +70,7 @@ e:\TMP\下载\学习\PCB\
 
 | 阶段 | 目标 | 当前状态 | 关键出口标准 |
 | :---: | :--- | :---: | :--- |
-| **基线** | 现有固件 + PC 有线伴侣 | ✅ 已实机验证 | 实机 `0x82` 确认 `FW v2.9.0` (`320×240`)，7 页 UI（含红外遥控与 P5 年线）+ GitHub 仓库已同步；裸板功耗待 ZT102A 到货补测 |
+| **基线** | 现有固件 + PC 有线伴侣 | ✅ 已实机验证 | 实机 `0x82` 确认 `FW v2.9.0` (`320×240`)，8 页 UI（含红外遥控、坦克大战、俄罗斯方块与 P5 年线）+ GitHub 仓库已同步；裸板功耗待 ZT102A 到货补测 |
 | **阶段 1** | **CO₂ + 温湿度（SCD40）** | 🟡 软件就绪/待硬件到货 | 已完成 `env_core`、P5 软 I²C、SCD40 驱动、`PAGE_ENV=5` 与 7/7 PC 回放测试；已购紫色无 LDO SCD40 与 ZT102A，到货接线实测 |
 | **阶段 2** | **Wi-Fi 无线串口桥（ESP32-C3）** | ⬜ 待开始 | 经 USART1 + 局域网 TCP/TLS 替代数据线；无线控音、断网保本地采样、603 B 突发无丢帧 |
 | **阶段 3** | **PM2.5/PM10（PMS5003）** | ⬜ 待开始 | 接 USART2 只收（PA3）+ SET 控休眠（PA4）；分隔风道，风扇停启与 30 s 预热提示正常 |

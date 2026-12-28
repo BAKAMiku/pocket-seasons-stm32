@@ -44,7 +44,7 @@ def fmt_age(age_ms: int) -> str:
 
 def format_ir_diag(d: IrDiag) -> str:
     lines = [
-        f"PAGE       : P{d.page + 1}/7 | PA1={'HIGH' if d.pin_high else 'LOW'}",
+        f"PAGE       : P{d.page + 1}/8 | PA1={'HIGH' if d.pin_high else 'LOW'}",
         f"COUNTERS   : F={d.frame_count}  R={d.repeat_count}  E={d.error_count}  EDG={d.edge_count}  GLT={d.glitch_count}",
         f"LAST ERR   : {d.error_name} ({fmt_age(d.last_err_age_ms)}) | BITS={d.last_bits}/32 | RAW=0x{d.last_raw_bits:08X}",
         f"TIMING     : LEADER={d.last_leader_low_us}us / {d.last_leader_hi_us}us | LAST_PULSE={d.last_low_us}us / {d.last_high_us}us",
