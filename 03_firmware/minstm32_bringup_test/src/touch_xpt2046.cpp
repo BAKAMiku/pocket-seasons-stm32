@@ -208,9 +208,9 @@ bool touchPollClick(uint32_t nowMs, int16_t& outX, int16_t& outY) {
                 // 冷却期校验：避免快速双击或回弹重复触发
                 if (s_lastClickMs == 0 || (nowMs - s_lastClickMs >= CLICK_COOLDOWN_MS)) {
                     s_lastClickMs = nowMs;
-                    // 映射到横屏 320x240（ALIENTEK 2.8" 典型有效 ADC 范围 220..3880）
+                    // 映射到横屏 320x240（ILI9341 0x28 横屏下 X 正向、Y 反向，ALIENTEK 2.8" 典型有效 ADC 范围 220..3880）
                     outX = mapRangeClamped(s_sampleRawX, 220, 3880, 0, LCD_W - 1);
-                    outY = mapRangeClamped(s_sampleRawY, 220, 3880, 0, LCD_H - 1);
+                    outY = mapRangeClamped(s_sampleRawY, 220, 3880, LCD_H - 1, 0);
                     return true;
                 }
             }

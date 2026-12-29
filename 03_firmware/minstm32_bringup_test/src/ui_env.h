@@ -7,6 +7,7 @@
 void envUiInit();
 void envUiCycleTrendChannel();
 void envUiToggleDiagMode();
+bool envUiHandleTouch(uint16_t x, uint16_t y);
 
 void envUiDrawStatic(bool pcOnline);
 void envUiUpdate(const env_core::EnvCore& core,
