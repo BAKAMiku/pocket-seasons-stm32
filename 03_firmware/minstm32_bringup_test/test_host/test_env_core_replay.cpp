@@ -226,6 +226,46 @@ static void testTrendRingWraparound() {
     EXPECT_EQ(co2, 990);
 }
 
+static void test24hBucketAggregationAndWraparound() {
+    EnvCore core;
+    core.init(0, 5000UL, 3);
+    EXPECT_EQ(core.getTrend24hCount(), 0);
+
+    uint8_t f1[9], f2[9];
+    makeScd40Frame(500, 0x6667, 0x5EB9, f1);
+    makeScd40Frame(700, 0x6667, 0x5EB9, f2);
+
+    // Same 15-min bucket -> live preview shows average (600 ppm)
+    EXPECT_TRUE(core.ingestScd40Raw(f1, 1000UL));
+    EXPECT_TRUE(core.ingestScd40Raw(f2, 6000UL));
+    EXPECT_EQ(core.getTrend24hCount(), 1);
+
+    Trend24hSlot slot{};
+    EXPECT_TRUE(core.getTrend24hAt(0, slot));
+    EXPECT_EQ(slot.co2Ppm, 600);
+    EXPECT_EQ(slot.validMask, (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH));
+
+    // Advance 2 buckets (30 min) with no samples -> bucket 0 archived (600), bucket 1 is empty gap (validMask=0)
+    core.tick(1000UL + TREND_24H_BUCKET_MS * 2UL);
+    EXPECT_EQ(core.getTrend24hCount(), 2);
+    EXPECT_TRUE(core.getTrend24hAt(0, slot));
+    EXPECT_EQ(slot.co2Ppm, 600);
+    EXPECT_TRUE(core.getTrend24hAt(1, slot));
+    EXPECT_EQ(slot.validMask, 0);
+
+    // Push 100 buckets (>96) to verify pure-SRAM ring wraparound
+    uint32_t t = 1000UL + TREND_24H_BUCKET_MS * 2UL;
+    for (uint16_t b = 0; b < 100; b++) {
+        uint8_t f[9];
+        makeScd40Frame((uint16_t)(400 + b * 10), 0x6667, 0x5EB9, f);
+        EXPECT_TRUE(core.ingestScd40Raw(f, t));
+        t += TREND_24H_BUCKET_MS;
+    }
+    EXPECT_EQ(core.getTrend24hCount(), TREND_24H_LEN);
+    EXPECT_TRUE(core.getTrend24hAt(TREND_24H_LEN - 1, slot));
+    EXPECT_EQ(slot.co2Ppm, 400 + 99 * 10);
+}
+
 int main() {
     testCrc8DatasheetVector();
     testDataReadyParsing();
@@ -234,9 +274,10 @@ int main() {
     testFaultRecoveryAndTrendGaps();
     testSleepModeNoFalseStale();
     testTrendRingWraparound();
+    test24hBucketAggregationAndWraparound();
 
     if (g_failures == 0) {
-        printf("[PASS] All 7 env_core replay test suites passed!\n");
+        printf("[PASS] All 8 env_core replay test suites passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failures);

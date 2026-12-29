@@ -74,7 +74,19 @@ const char* stateLabel(EnvState st) {
 }
 
 EnvCore::EnvCore()
-    : snap_{}, lastTrendMs_(0), hasTrendAnchor_(false) {}
+    : snap_{},
+      lastTrendMs_(0),
+      hasTrendAnchor_(false),
+      bucket24hStartMs_(0),
+      has24hAnchor_(false),
+      accCo2Sum_(0),
+      accTempSum_(0),
+      accHumiSum_(0),
+      accCo2Cnt_(0),
+      accTrhCnt_(0),
+      accPm25Sum_(0),
+      accPm10Sum_(0),
+      accPmCnt_(0) {}
 
 void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
     memset(&snap_, 0, sizeof(snap_));
@@ -95,8 +107,18 @@ void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
     snap_.pm.source  = SRC_NONE;
     snap_.pm.state   = ENV_WAIT;
 
-    lastTrendMs_    = nowMs;
-    hasTrendAnchor_ = false;
+    lastTrendMs_      = nowMs;
+    hasTrendAnchor_   = false;
+    bucket24hStartMs_ = nowMs;
+    has24hAnchor_     = false;
+    accCo2Sum_        = 0;
+    accTempSum_       = 0;
+    accHumiSum_       = 0;
+    accCo2Cnt_        = 0;
+    accTrhCnt_        = 0;
+    accPm25Sum_       = 0;
+    accPm10Sum_       = 0;
+    accPmCnt_         = 0;
 }
 
 void EnvCore::setPeriodMs(uint32_t periodMs) {
@@ -191,6 +213,23 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
         hasTrendAnchor_ = true;
     }
 
+    // Accumulate into 24-hour 15-minute SRAM bucket
+    if (!has24hAnchor_) {
+        bucket24hStartMs_ = nowMs;
+        has24hAnchor_ = true;
+    } else {
+        advance24hBuckets(nowMs);
+    }
+    if (accCo2Cnt_ < 65000U) {
+        accCo2Sum_ += sample.co2Ppm;
+        accCo2Cnt_++;
+    }
+    if (accTrhCnt_ < 65000U) {
+        accTempSum_ += sample.tempX10;
+        accHumiSum_ += sample.humiX10;
+        accTrhCnt_++;
+    }
+
     return true;
 }
 
@@ -221,6 +260,104 @@ void EnvCore::tick(uint32_t nowMs) {
         (uint32_t)(nowMs - lastTrendMs_) >= snap_.periodMs) {
         pushTrend(0, 0, 0, 0, nowMs);
     }
+
+    if (has24hAnchor_) {
+        advance24hBuckets(nowMs);
+    }
+}
+
+void EnvCore::advance24hBuckets(uint32_t nowMs) {
+    uint8_t steps = 0;
+    while ((uint32_t)(nowMs - bucket24hStartMs_) >= TREND_24H_BUCKET_MS && steps < TREND_24H_LEN) {
+        flush24hBucket();
+        bucket24hStartMs_ += TREND_24H_BUCKET_MS;
+        steps++;
+    }
+    if ((uint32_t)(nowMs - bucket24hStartMs_) >= TREND_24H_BUCKET_MS) {
+        bucket24hStartMs_ = nowMs;
+    }
+}
+
+void EnvCore::flush24hBucket() {
+    Trend24hSlot slot{};
+    if (accCo2Cnt_ > 0) {
+        slot.co2Ppm = (uint16_t)((accCo2Sum_ + (accCo2Cnt_ / 2U)) / accCo2Cnt_);
+        slot.validMask |= TREND_VALID_CO2;
+    }
+    if (accTrhCnt_ > 0) {
+        int32_t half = (accTempSum_ >= 0) ? (int32_t)(accTrhCnt_ / 2U) : -(int32_t)(accTrhCnt_ / 2U);
+        slot.tempX10 = (int16_t)((accTempSum_ + half) / (int32_t)accTrhCnt_);
+        slot.humiX10 = (uint16_t)((accHumiSum_ + (accTrhCnt_ / 2U)) / accTrhCnt_);
+        slot.validMask |= TREND_VALID_TRH;
+    }
+    if (accPmCnt_ > 0) {
+        slot.pm25Ug = (uint16_t)((accPm25Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
+        slot.pm10Ug = (uint16_t)((accPm10Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
+        slot.validMask |= TREND_VALID_PM;
+    }
+    pushTrend24h(slot);
+
+    accCo2Sum_  = 0;
+    accTempSum_ = 0;
+    accHumiSum_ = 0;
+    accCo2Cnt_  = 0;
+    accTrhCnt_  = 0;
+    accPm25Sum_ = 0;
+    accPm10Sum_ = 0;
+    accPmCnt_   = 0;
+}
+
+void EnvCore::pushTrend24h(const Trend24hSlot& slot) {
+    uint8_t idx = snap_.trend24hHead;
+    snap_.trend24h[idx] = slot;
+    snap_.trend24hHead = (uint8_t)((idx + 1U) % TREND_24H_LEN);
+    if (snap_.trend24hCount < TREND_24H_LEN) {
+        snap_.trend24hCount++;
+    }
+}
+
+uint8_t EnvCore::getTrend24hCount() const {
+    bool hasActive = (accCo2Cnt_ > 0 || accTrhCnt_ > 0 || accPmCnt_ > 0);
+    uint8_t total = (uint8_t)(snap_.trend24hCount + (hasActive ? 1U : 0U));
+    return (total > TREND_24H_LEN) ? TREND_24H_LEN : total;
+}
+
+bool EnvCore::getTrend24hAt(uint8_t idx, Trend24hSlot& outSlot) const {
+    bool hasActive = (accCo2Cnt_ > 0 || accTrhCnt_ > 0 || accPmCnt_ > 0);
+    uint8_t archivedUsed = snap_.trend24hCount;
+    uint8_t dropOldest = 0;
+    if (hasActive && archivedUsed >= TREND_24H_LEN) {
+        archivedUsed = (uint8_t)(TREND_24H_LEN - 1U);
+        dropOldest = 1U;
+    }
+    uint8_t total = (uint8_t)(archivedUsed + (hasActive ? 1U : 0U));
+    if (idx >= total) {
+        return false;
+    }
+    if (idx < archivedUsed) {
+        uint8_t start = (snap_.trend24hCount < TREND_24H_LEN) ? 0 : snap_.trend24hHead;
+        uint8_t pos   = (uint8_t)((start + dropOldest + idx) % TREND_24H_LEN);
+        outSlot = snap_.trend24h[pos];
+        return true;
+    }
+    // Live active bucket preview
+    outSlot = Trend24hSlot{};
+    if (accCo2Cnt_ > 0) {
+        outSlot.co2Ppm = (uint16_t)((accCo2Sum_ + (accCo2Cnt_ / 2U)) / accCo2Cnt_);
+        outSlot.validMask |= TREND_VALID_CO2;
+    }
+    if (accTrhCnt_ > 0) {
+        int32_t half = (accTempSum_ >= 0) ? (int32_t)(accTrhCnt_ / 2U) : -(int32_t)(accTrhCnt_ / 2U);
+        outSlot.tempX10 = (int16_t)((accTempSum_ + half) / (int32_t)accTrhCnt_);
+        outSlot.humiX10 = (uint16_t)((accHumiSum_ + (accTrhCnt_ / 2U)) / accTrhCnt_);
+        outSlot.validMask |= TREND_VALID_TRH;
+    }
+    if (accPmCnt_ > 0) {
+        outSlot.pm25Ug = (uint16_t)((accPm25Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
+        outSlot.pm10Ug = (uint16_t)((accPm10Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
+        outSlot.validMask |= TREND_VALID_PM;
+    }
+    return true;
 }
 
 void EnvCore::pushTrend(uint16_t co2, int16_t tempX10, uint16_t humiX10, uint8_t validMask, uint32_t nowMs) {
