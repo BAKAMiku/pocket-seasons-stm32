@@ -1,11 +1,11 @@
 /**
- * 正点原子 MiniSTM32 (320x240 ILI9341) — 页面 6：室内空气监测 (SCD40 CO2 + 温湿度)
+ * 正点原子 MiniSTM32 (320x240 ILI9341) — 页面 6：空气质量监测 (AIR QUALITY: 温湿度 + CO2)
  *
- * 布局（暗色赛博卡片风，局部重绘，零全屏缓冲，纯 5x7 ASCII 字体）：
- *   [0..23]    顶栏：INDOOR AIR (或 DEMO) | 时钟/LOCAL | SCD40 状态徽章
- *   [28..93]   主卡：CO2 超大读数 (scale=4) + ppm + 量程进度条 + 样本年龄
- *   [98..147]  中排双卡：左卡 室内 TEMP / RH；右卡 PM2.5 / PM10 预留占位（阶段 3）
- *   [152..219] 底卡：44 点趋势折线图（断口不补零，KEY0 切 CO2/TEMP/RH）或 P5 I2C 诊断视图（KEY1 切换）
+ * 布局（暗色赛博卡片风，局部重绘，零全屏缓冲，三行等高 61px 均分，间隙 4px）：
+ *   [0..23]    顶栏：AIR QUALITY (或 DEMO) | 时钟/LOCAL | 传感器状态徽章
+ *   [29..89]   主卡：室内温湿度超大双栏读数 (TEMPERATURE / HUMIDITY, scale=3)
+ *   [94..154]  中排双卡：左卡 CO2 读数 (w=150, 四级色阶)；右卡 PM2.5 / PM10 预留 (w=150)
+ *   [159..219] 底卡：44 点趋势折线图（min:x  max:x，KEY0 切通道）或 P5 I2C 诊断视图（KEY1 切换）
  *   [224..239] 共享底部 STM32 MCU 资源监控条
  */
 
@@ -27,7 +27,9 @@ constexpr uint16_t COL_MUTED    = 0x8C71;
 constexpr uint16_t COL_SOFT     = 0xCE79;
 constexpr uint16_t COL_MINT     = 0x07EC;
 constexpr uint16_t COL_SKY      = 0x3DFF;
+constexpr uint16_t COL_YELLOW   = 0xFFE0;
 constexpr uint16_t COL_AMBER    = 0xFD20;
+constexpr uint16_t COL_ORANGE   = 0xFB20;
 constexpr uint16_t COL_CORAL    = 0xFB2C;
 constexpr uint16_t COL_DANGER   = 0xF800;
 
@@ -47,9 +49,10 @@ static uint32_t     s_lastSig     = 0;
 
 static uint16_t co2Color(uint16_t ppm, bool valid) {
     if (!valid) return COL_MUTED;
-    if (ppm >= 1500) return COL_CORAL;
-    if (ppm >= 1000) return COL_AMBER;
-    return COL_MINT;
+    if (ppm >= 2000) return COL_DANGER; // 红：>= 2000 ppm
+    if (ppm >= 1500) return COL_ORANGE; // 橙：1500..1999 ppm
+    if (ppm >= 1000) return COL_YELLOW; // 黄：1000..1499 ppm
+    return COL_MINT;                    // 绿：< 1000 ppm
 }
 
 static void stateBadgeColors(env_core::EnvState st, uint16_t& fg, uint16_t& bg) {
@@ -93,13 +96,6 @@ static void drawThickSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uin
     }
 }
 
-static void drawProgressBar(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t pct, uint16_t fillCol) {
-    if (pct > 100) pct = 100;
-    uint16_t fw = (uint16_t)(((uint32_t)w * pct) / 100);
-    if (fw > 0) lcdFillRect(x, y, fw, h, fillCol);
-    if (fw < w) lcdFillRect(x + fw, y, w - fw, h, COL_TRACK);
-}
-
 static void formatSignedTenth(int16_t valX10, char* out, size_t cap) {
     bool neg = (valX10 < 0);
     int32_t absV = neg ? -(int32_t)valX10 : (int32_t)valX10;
@@ -131,7 +127,7 @@ static uint32_t calcSnapshotSig(const env_core::EnvSnapshot& s, uint32_t ageSec)
 static void drawTrendCard(const env_core::EnvCore& core) {
     const env_core::EnvSnapshot& s = core.snapshot();
 
-    lcdFillRect(9, 153, 302, 65, COL_CARD);
+    lcdFillRect(9, 160, 302, 59, COL_CARD);
 
     const char* chTitle = (s_trendCh == TREND_CO2)
                               ? "TREND: CO2 (ppm)"
@@ -140,13 +136,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
                            ? COL_MINT
                            : ((s_trendCh == TREND_TEMP) ? COL_AMBER : COL_SKY);
 
-    lcdDrawText(16, 156, chTitle, COLOR_WHITE, COL_CARD, 1, 18);
+    lcdDrawText(16, 163, chTitle, COLOR_WHITE, COL_CARD, 1, 18);
 
-    // Plot area: x=16..303 (w=288), y=169..213 (h=44)
+    // Plot area: x=16..303 (w=288), y=175..214 (h=40)
     constexpr int16_t GX = 16;
-    constexpr int16_t GY = 169;
+    constexpr int16_t GY = 175;
     constexpr int16_t GW = 288;
-    constexpr int16_t GH = 44;
+    constexpr int16_t GH = 40;
 
     lcdFillRect(GX, GY, GW, GH, COL_TRACK);
     for (int16_t dx = 4; dx < GW - 4; dx += 10) {
@@ -180,27 +176,29 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         }
     }
 
-    char rngBuf[22];
+    char rngBuf[28];
     if (!hasAny) {
         snprintf(rngBuf, sizeof(rngBuf), "K0:CH  K1:DIAG");
-        lcdDrawText(214, 156, rngBuf, COL_MUTED, COL_CARD, 1, 15);
-        lcdDrawText(92, 187, "WAITING FOR SAMPLES", COL_MUTED, COL_TRACK, 1, 20);
+        lcdDrawText(220, 163, rngBuf, COL_MUTED, COL_CARD, 1, 15);
+        lcdDrawText(92, 191, "WAITING FOR SAMPLES", COL_MUTED, COL_TRACK, 1, 20);
         return;
     }
 
     if (s_trendCh == TREND_CO2) {
-        snprintf(rngBuf, sizeof(rngBuf), "%ld-%ld", (long)minV, (long)maxV);
+        snprintf(rngBuf, sizeof(rngBuf), "min:%ld  max:%ld", (long)minV, (long)maxV);
     } else if (s_trendCh == TREND_TEMP) {
         char b1[8], b2[8];
         formatSignedTenth((int16_t)minV, b1, sizeof(b1));
         formatSignedTenth((int16_t)maxV, b2, sizeof(b2));
-        snprintf(rngBuf, sizeof(rngBuf), "%s..%sC", b1, b2);
+        snprintf(rngBuf, sizeof(rngBuf), "min:%s  max:%sC", b1, b2);
     } else {
-        snprintf(rngBuf, sizeof(rngBuf), "%ld.%1ld..%ld.%1ld%%",
+        snprintf(rngBuf, sizeof(rngBuf), "min:%ld.%1ld  max:%ld.%1ld%%",
                  (long)(minV / 10), (long)(minV % 10),
                  (long)(maxV / 10), (long)(maxV % 10));
     }
-    lcdDrawText(206, 156, rngBuf, COL_SOFT, COL_CARD, 1, 16);
+    uint16_t rngLen = (uint16_t)strlen(rngBuf);
+    uint16_t rngX = (rngLen * 6 < 184) ? (uint16_t)(304 - rngLen * 6) : 120;
+    lcdDrawText(rngX, 163, rngBuf, COL_SOFT, COL_CARD, 1, rngLen);
 
     // Pad vertical range so flat lines stay centered
     int32_t pad = (s_trendCh == TREND_CO2) ? 50 : 10;
@@ -256,28 +254,28 @@ static void drawTrendCard(const env_core::EnvCore& core) {
 }
 
 static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
-    lcdFillRect(9, 153, 302, 65, COL_CARD);
-    lcdDrawText(16, 156, "P5 I2C & SENSOR DIAG", COLOR_CYAN, COL_CARD, 1, 22);
-    lcdDrawText(254, 156, "K1:BACK", COL_AMBER, COL_CARD, 1, 8);
+    lcdFillRect(9, 160, 302, 59, COL_CARD);
+    lcdDrawText(16, 163, "P5 I2C & SENSOR DIAG", COLOR_CYAN, COL_CARD, 1, 22);
+    lcdDrawText(254, 163, "K1:BACK", COL_AMBER, COL_CARD, 1, 8);
 
     char line[50];
     const char* eepStr = !s.diag.probed ? "PEND" : (s.diag.eeprom0x50Ack ? "ACK" : "NACK");
     const char* scdStr = !s.diag.probed ? "PEND" : (s.diag.scd400x62Ack  ? "ACK" : "NACK");
     snprintf(line, sizeof(line), "I2C 0x50(EEP):%-4s 0x62(SCD):%-4s", eepStr, scdStr);
-    lcdDrawText(16, 170, line, s.diag.scd400x62Ack ? COL_MINT : COL_AMBER, COL_CARD, 1, 46);
+    lcdDrawText(16, 175, line, s.diag.scd400x62Ack ? COL_MINT : COL_AMBER, COL_CARD, 1, 46);
 
     snprintf(line, sizeof(line), "ST  CO2:%-5s TRH:%-5s PER:%lus",
              env_core::stateLabel(s.co2.state),
              env_core::stateLabel(s.trH.state),
              (unsigned long)(s.periodMs / 1000UL));
-    lcdDrawText(16, 183, line, COL_SOFT, COL_CARD, 1, 46);
+    lcdDrawText(16, 186, line, COL_SOFT, COL_CARD, 1, 46);
 
     snprintf(line, sizeof(line), "ERR NACK:%lu CRC:%lu Z0:%lu REC:%lu",
              (unsigned long)s.diag.i2cNackCount,
              (unsigned long)s.diag.crcErrCount,
              (unsigned long)s.diag.zeroCo2Count,
              (unsigned long)s.diag.recoverCount);
-    lcdDrawText(16, 196, line, (s.co2.errCount > 0) ? COL_CORAL : COL_MUTED, COL_CARD, 1, 46);
+    lcdDrawText(16, 197, line, (s.co2.errCount > 0) ? COL_CORAL : COL_MUTED, COL_CARD, 1, 46);
 
     if (s.co2.everValid) {
         snprintf(line, sizeof(line), "AGE:%lus  PTS:%u/%u  SRC:%s",
@@ -324,43 +322,40 @@ void envUiDrawStatic(bool pcOnline) {
     // Top bar (y=0..23)
     lcdFillRect(0, 0, LCD_W, 24, COL_HEADER);
     lcdDrawHLine(0, 24, LCD_W, COL_MINT);
-    lcdDrawText(8, 8, "INDOOR AIR", COLOR_WHITE, COL_HEADER, 1, 14);
+    lcdDrawText(8, 8, "AIR QUALITY", COLOR_WHITE, COL_HEADER, 1, 14);
     lcdDrawText(152, 8, pcOnline ? "--:--:--" : "LOCAL   ", COL_MUTED, COL_HEADER, 1, 8);
     drawStatusBadge(env_core::ENV_WAIT);
 
-    // Card 1: Main CO2 (x=8..311, y=28..93, h=66)
-    lcdFillRect(8, 28, 304, 66, COL_CARD);
-    lcdDrawRect(8, 28, 304, 66, COL_BORDER);
-    lcdFillRect(8, 28, 3, 66, COL_MINT);
-    lcdDrawText(16, 33, "CO2 (SCD40)", COL_MUTED, COL_CARD, 1, 16);
-    lcdDrawText(16, 50, "----", COL_MUTED, COL_CARD, 4, 4);
-    lcdDrawText(118, 66, "ppm", COL_MUTED, COL_CARD, 2, 3);
-    lcdDrawText(186, 36, "RANGE 400-2000", COL_MUTED, COL_CARD, 1, 16);
-    lcdDrawRect(186, 50, 116, 12, COL_BORDER);
-    lcdFillRect(187, 51, 114, 10, COL_TRACK);
-    lcdDrawText(186, 68, "WAIT SENSOR...", COL_MUTED, COL_CARD, 1, 18);
+    // Card 1: Main Temp / Humidity (x=8..311, y=29..89, h=61)
+    lcdFillRect(8, 29, 304, 61, COL_CARD);
+    lcdDrawRect(8, 29, 304, 61, COL_BORDER);
+    lcdDrawText(20, 35, "TEMPERATURE", COL_MUTED, COL_CARD, 1, 14);
+    lcdDrawText(20, 54, "--.-", COL_MUTED, COL_CARD, 3, 4);
+    lcdDrawRect(95, 55, 5, 5, COL_MUTED);
+    lcdDrawChar(103, 54, 'C', COL_MUTED, COL_CARD, 3);
+    lcdFillRect(160, 36, 1, 47, COL_BORDER);
+    lcdDrawText(174, 35, "HUMIDITY", COL_MUTED, COL_CARD, 1, 12);
+    lcdDrawText(174, 54, "--.-%", COL_MUTED, COL_CARD, 3, 5);
 
-    // Card 2L: Indoor Temp / RH (x=8..187, y=98..147, h=50)
-    lcdFillRect(8, 98, 180, 50, COL_CARD);
-    lcdDrawRect(8, 98, 180, 50, COL_BORDER);
-    lcdFillRect(8, 98, 3, 50, COL_AMBER);
-    lcdDrawText(16, 103, "TEMP / HUMIDITY", COL_MUTED, COL_CARD, 1, 18);
-    lcdDrawText(16, 119, "--.-", COL_MUTED, COL_CARD, 2, 4);
-    lcdDrawRect(68, 120, 4, 4, COL_MUTED);
-    lcdDrawChar(74, 119, 'C', COL_MUTED, COL_CARD, 2);
-    lcdDrawText(114, 119, "--.-%", COL_MUTED, COL_CARD, 2, 5);
+    // Card 2L: CO2 (x=8..157, y=94..154, w=150, h=61)
+    lcdFillRect(8, 94, 150, 61, COL_CARD);
+    lcdDrawRect(8, 94, 150, 61, COL_BORDER);
+    lcdFillRect(8, 95, 4, 59, COL_MUTED);
+    lcdDrawText(22, 100, "CO2", COL_MUTED, COL_CARD, 1, 6);
+    lcdDrawText(22, 119, "----", COL_MUTED, COL_CARD, 3, 4);
+    lcdDrawText(99, 126, "ppm", COL_MUTED, COL_CARD, 2, 3);
 
-    // Card 2R: PM2.5 / PM10 Placeholder (x=192..311, y=98..147, h=50)
-    lcdFillRect(192, 98, 120, 50, COL_CARD);
-    lcdDrawRect(192, 98, 120, 50, COL_BORDER);
-    lcdFillRect(192, 98, 3, 50, COL_MUTED);
-    lcdDrawText(200, 103, "PM2.5 / PM10", COL_MUTED, COL_CARD, 1, 14);
-    lcdDrawText(200, 117, "2.5: -- ug/m3", COL_MUTED, COL_CARD, 1, 15);
-    lcdDrawText(200, 130, " 10: -- ug/m3", COL_MUTED, COL_CARD, 1, 15);
+    // Card 2R: PM2.5 / PM10 Placeholder (x=162..311, y=94..154, w=150, h=61)
+    lcdFillRect(162, 94, 150, 61, COL_CARD);
+    lcdDrawRect(162, 94, 150, 61, COL_BORDER);
+    lcdFillRect(162, 95, 3, 59, COL_MUTED);
+    lcdDrawText(176, 100, "PM2.5 / PM10", COL_MUTED, COL_CARD, 1, 14);
+    lcdDrawText(176, 118, "2.5: -- ug/m3", COL_MUTED, COL_CARD, 1, 15);
+    lcdDrawText(176, 134, " 10: -- ug/m3", COL_MUTED, COL_CARD, 1, 15);
 
-    // Card 3: Trend / Diagnostics (x=8..311, y=152..219, h=68)
-    lcdFillRect(8, 152, 304, 68, COL_CARD);
-    lcdDrawRect(8, 152, 304, 68, COL_BORDER);
+    // Card 3: Trend / Diagnostics (x=8..311, y=159..219, h=61)
+    lcdFillRect(8, 159, 304, 61, COL_CARD);
+    lcdDrawRect(8, 159, 304, 61, COL_BORDER);
 
     s_forceRedraw = true;
     s_lastState   = 0xFF;
@@ -387,11 +382,11 @@ void envUiUpdate(const env_core::EnvCore& core,
     s_lastOnline = pcOnline;
 
     if (s_forceRedraw) {
-        lcdDrawText(8, 8, s.demoMode ? "INDOOR DEMO" : "INDOOR AIR ", s.demoMode ? COL_AMBER : COLOR_WHITE, COL_HEADER, 1, 14);
+        lcdDrawText(8, 8, s.demoMode ? "AIR DEMO   " : "AIR QUALITY", s.demoMode ? COL_AMBER : COLOR_WHITE, COL_HEADER, 1, 14);
     }
 
     uint32_t ageSec = s.co2.everValid ? ((uint32_t)(nowMs - s.co2.lastValidMs) / 1000UL) : 0UL;
-    uint32_t sig = calcSnapshotSig(s, ageSec);
+    uint32_t sig = calcSnapshotSig(s, s_diagMode ? ageSec : 0UL);
 
     if (!s_forceRedraw && sig == s_lastSig) {
         return;
@@ -404,46 +399,7 @@ void envUiUpdate(const env_core::EnvCore& core,
         s_lastState = (uint8_t)s.co2.state;
     }
 
-    // 1. Main CO2 card
-    bool co2Ok = (s.co2.state == env_core::ENV_OK);
-    uint16_t cCol = co2Color(s.co2Ppm, co2Ok);
-    lcdFillRect(8, 29, 3, 64, cCol);
-
-    char co2Buf[8];
-    if (co2Ok) {
-        snprintf(co2Buf, sizeof(co2Buf), "%4u", (unsigned)s.co2Ppm);
-    } else {
-        snprintf(co2Buf, sizeof(co2Buf), "----");
-    }
-    lcdDrawText(16, 50, co2Buf, cCol, COL_CARD, 4, 4);
-    lcdDrawText(118, 66, "ppm", co2Ok ? COL_SOFT : COL_MUTED, COL_CARD, 2, 3);
-
-    uint8_t barPct = 0;
-    if (co2Ok && s.co2Ppm > 400) {
-        uint32_t rel = (uint32_t)(s.co2Ppm - 400);
-        barPct = (rel >= 1600UL) ? 100 : (uint8_t)((rel * 100UL) / 1600UL);
-    }
-    drawProgressBar(187, 51, 114, 10, barPct, cCol);
-
-    char subBuf[22];
-    if (co2Ok) {
-        snprintf(subBuf, sizeof(subBuf), "AGE:%lus  OK", (unsigned long)ageSec);
-    } else if (s.co2.state == env_core::ENV_SLEEPING) {
-        snprintf(subBuf, sizeof(subBuf), "MODE: SLEEP");
-    } else if (s.co2.state == env_core::ENV_STALE) {
-        snprintf(subBuf, sizeof(subBuf), "STALE (%lus)", (unsigned long)ageSec);
-    } else if (s.co2.state == env_core::ENV_FAULT) {
-        if (s.diag.probed && !s.diag.scd400x62Ack) {
-            snprintf(subBuf, sizeof(subBuf), "NO SCD40 (0x62)");
-        } else {
-            snprintf(subBuf, sizeof(subBuf), "FAULT ERR:%lu", (unsigned long)s.co2.errCount);
-        }
-    } else {
-        snprintf(subBuf, sizeof(subBuf), "WAIT SAMPLE...");
-    }
-    lcdDrawText(186, 68, subBuf, co2Ok ? COL_SOFT : COL_AMBER, COL_CARD, 1, 18);
-
-    // 2. Temp / RH card
+    // 1. Main Temp / Humidity card (top)
     bool trhOk = (s.trH.state == env_core::ENV_OK);
     char tStr[10];
     char hStr[10];
@@ -454,14 +410,34 @@ void envUiUpdate(const env_core::EnvCore& core,
         snprintf(tStr, sizeof(tStr), "--.-");
         snprintf(hStr, sizeof(hStr), "--.-%%");
     }
-    lcdFillRect(14, 118, 170, 18, COL_CARD);
+    lcdFillRect(16, 51, 140, 28, COL_CARD);
     uint16_t tCol = trhOk ? COLOR_WHITE : COL_MUTED;
     uint16_t tLen = (uint16_t)strlen(tStr);
-    lcdDrawText(16, 119, tStr, tCol, COL_CARD, 2, tLen);
-    uint16_t degX = (uint16_t)(16 + tLen * 12 + 3);
-    lcdDrawRect(degX, 120, 4, 4, trhOk ? COL_AMBER : COL_MUTED);
-    lcdDrawChar((uint16_t)(degX + 6), 119, 'C', tCol, COL_CARD, 2);
-    lcdDrawText(114, 119, hStr, tCol, COL_CARD, 2, 6);
+    lcdDrawText(20, 54, tStr, tCol, COL_CARD, 3, tLen);
+    uint16_t degX = (uint16_t)(20 + tLen * 18 + 3);
+    lcdDrawRect(degX, 55, 5, 5, trhOk ? COL_AMBER : COL_MUTED);
+    lcdDrawChar((uint16_t)(degX + 8), 54, 'C', tCol, COL_CARD, 3);
+
+    lcdFillRect(170, 51, 136, 28, COL_CARD);
+    uint16_t hCol = trhOk ? COL_SKY : COL_MUTED;
+    lcdDrawText(174, 54, hStr, hCol, COL_CARD, 3, (uint16_t)strlen(hStr));
+
+    // 2. CO2 card (mid-left, w=150, h=61)
+    bool co2Ok = (s.co2.state == env_core::ENV_OK);
+    uint16_t cCol = co2Color(s.co2Ppm, co2Ok);
+    lcdFillRect(8, 95, 4, 59, cCol);
+
+    char co2Buf[8];
+    if (co2Ok) {
+        snprintf(co2Buf, sizeof(co2Buf), "%u", (unsigned)s.co2Ppm);
+    } else {
+        snprintf(co2Buf, sizeof(co2Buf), "----");
+    }
+    lcdFillRect(18, 117, 136, 25, COL_CARD);
+    uint16_t cLen = (uint16_t)strlen(co2Buf);
+    lcdDrawText(22, 119, co2Buf, cCol, COL_CARD, 3, cLen);
+    uint16_t ppmX = (uint16_t)(22 + cLen * 18 + ((cLen >= 5) ? 3 : 5));
+    lcdDrawText(ppmX, 126, "ppm", co2Ok ? COL_SOFT : COL_MUTED, COL_CARD, 2, 3);
 
     // 3. Bottom Trend / Diagnostics card
     if (s_diagMode) {
