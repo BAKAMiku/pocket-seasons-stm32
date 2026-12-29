@@ -20,8 +20,9 @@ namespace {
 constexpr uint16_t COL_BG       = 0x0863;
 constexpr uint16_t COL_HEADER   = 0x10C5;
 constexpr uint16_t COL_CARD     = 0x10E6;
-constexpr uint16_t COL_BORDER   = 0x29A9;
-constexpr uint16_t COL_TRACK    = 0x1927;
+constexpr uint16_t COL_BORDER     = 0x29A9;
+constexpr uint16_t COL_SEL_BORDER = 0x6B6D;
+constexpr uint16_t COL_TRACK      = 0x1927;
 constexpr uint16_t COL_GRID     = 0x2169;
 constexpr uint16_t COL_MUTED    = 0x8C71;
 constexpr uint16_t COL_SOFT     = 0xCE79;
@@ -34,13 +35,13 @@ constexpr uint16_t COL_CORAL    = 0xFB2C;
 constexpr uint16_t COL_DANGER   = 0xF800;
 
 enum TrendChannel : uint8_t {
-    TREND_CO2  = 0,
-    TREND_TEMP = 1,
-    TREND_HUMI = 2,
+    TREND_TRH  = 0, // 温湿度合并双折线
+    TREND_CO2  = 1, // CO2 折线
+    TREND_PM   = 2, // PM2.5 / PM10 预留折线
     TREND_CH_COUNT = 3
 };
 
-static TrendChannel s_trendCh     = TREND_CO2;
+static TrendChannel s_trendCh     = TREND_TRH;
 static bool         s_diagMode    = false;
 static bool         s_forceRedraw = true;
 static uint8_t      s_lastState   = 0xFF;
@@ -80,7 +81,7 @@ static void drawStatusBadge(env_core::EnvState st) {
     lcdDrawText(248, 8, buf, fg, bg, 1, 8);
 }
 
-static void drawThickSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col) {
+static void drawThinSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col) {
     int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
     int16_t dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
     int16_t sx = (x0 < x1) ? 1 : -1;
@@ -88,12 +89,20 @@ static void drawThickSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uin
     int16_t err = dx - dy;
 
     while (true) {
-        lcdFillRect((uint16_t)x0, (uint16_t)y0, 1, 2, col);
+        lcdFillRect((uint16_t)x0, (uint16_t)y0, 1, 1, col);
         if (x0 == x1 && y0 == y1) break;
         int16_t e2 = err * 2;
         if (e2 > -dy) { err -= dy; x0 += sx; }
         if (e2 < dx)  { err += dx; y0 += sy; }
     }
+}
+
+static void drawCardBorder(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool selected) {
+    uint16_t col = selected ? COL_SEL_BORDER : COL_BORDER;
+    lcdDrawRect(x, y, w, h, col);
+    lcdDrawRect((uint16_t)(x + 1), (uint16_t)(y + 1),
+                (uint16_t)(w - 2), (uint16_t)(h - 2),
+                selected ? COL_SEL_BORDER : COL_CARD);
 }
 
 static void formatSignedTenth(int16_t valX10, char* out, size_t cap) {
@@ -129,15 +138,6 @@ static void drawTrendCard(const env_core::EnvCore& core) {
 
     lcdFillRect(9, 160, 302, 59, COL_CARD);
 
-    const char* chTitle = (s_trendCh == TREND_CO2)
-                              ? "TREND: CO2 (ppm)"
-                              : ((s_trendCh == TREND_TEMP) ? "TREND: TEMP (C)" : "TREND: RH (%RH)");
-    uint16_t lineCol = (s_trendCh == TREND_CO2)
-                           ? COL_MINT
-                           : ((s_trendCh == TREND_TEMP) ? COL_AMBER : COL_SKY);
-
-    lcdDrawText(16, 163, chTitle, COLOR_WHITE, COL_CARD, 1, 18);
-
     // Plot area: x=16..303 (w=288), y=175..214 (h=40)
     constexpr int16_t GX = 16;
     constexpr int16_t GY = 175;
@@ -150,6 +150,130 @@ static void drawTrendCard(const env_core::EnvCore& core) {
     }
 
     uint8_t cnt = s.trendCount;
+
+    // --- 1. PM2.5 / PM10 预留统计图 ---
+    if (s_trendCh == TREND_PM) {
+        lcdDrawText(16, 163, "PM2.5/PM10", COLOR_WHITE, COL_CARD, 1, 12);
+        const char* pmRng = "2.5:--  10:--";
+        uint16_t pmLen = (uint16_t)strlen(pmRng);
+        lcdDrawText((uint16_t)(304 - pmLen * 6), 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
+        lcdDrawText(86, 191, "PM SENSOR NOT CONNECTED", COL_MUTED, COL_TRACK, 1, 24);
+        return;
+    }
+
+    // --- 2. 温湿度合并双折线统计图 (橙=温度, 蓝=湿度) ---
+    if (s_trendCh == TREND_TRH) {
+        lcdDrawText(16, 163, "T", COL_AMBER, COL_CARD, 1, 1);
+        lcdDrawText(22, 163, "/", COL_MUTED, COL_CARD, 1, 1);
+        lcdDrawText(28, 163, "RH", COL_SKY, COL_CARD, 1, 2);
+
+        int32_t minT = 0, maxT = 0;
+        int32_t minH = 0, maxH = 0;
+        bool hasAny = false;
+
+        for (uint8_t i = 0; i < cnt; i++) {
+            uint16_t co2 = 0, humi = 0;
+            int16_t temp = 0;
+            uint8_t mask = 0;
+            if (!core.getTrendAt(i, co2, temp, humi, mask)) continue;
+            if ((mask & env_core::TREND_VALID_TRH) == 0) continue;
+
+            if (!hasAny) {
+                minT = maxT = temp;
+                minH = maxH = humi;
+                hasAny = true;
+            } else {
+                if (temp < minT) minT = temp;
+                if (temp > maxT) maxT = temp;
+                if (humi < minH) minH = humi;
+                if (humi > maxH) maxH = humi;
+            }
+        }
+
+        if (!hasAny) {
+            const char* emptyTrh = "T:--  RH:--";
+            uint16_t eLen = (uint16_t)strlen(emptyTrh);
+            lcdDrawText((uint16_t)(304 - eLen * 6), 163, emptyTrh, COL_SOFT, COL_CARD, 1, eLen);
+            lcdDrawText(92, 191, "WAITING FOR SAMPLES", COL_MUTED, COL_TRACK, 1, 20);
+            return;
+        }
+
+        char bT1[8], bT2[8], tRng[20], hRng[20];
+        formatSignedTenth((int16_t)minT, bT1, sizeof(bT1));
+        formatSignedTenth((int16_t)maxT, bT2, sizeof(bT2));
+        snprintf(tRng, sizeof(tRng), "T:%s-%sC", bT1, bT2);
+        snprintf(hRng, sizeof(hRng), "RH:%ld.%1ld-%ld.%1ld%%",
+                 (long)(minH / 10), (long)(minH % 10),
+                 (long)(maxH / 10), (long)(maxH % 10));
+
+        uint16_t tLen = (uint16_t)strlen(tRng);
+        uint16_t hLen = (uint16_t)strlen(hRng);
+        uint16_t hX = (hLen * 6 < 240) ? (uint16_t)(304 - hLen * 6) : 64;
+        uint16_t tW = (uint16_t)(tLen * 6);
+        uint16_t tX = (hX > tW + 8) ? (uint16_t)(hX - tW - 8) : 46;
+        lcdDrawText(tX, 163, tRng, COL_SOFT, COL_CARD, 1, tLen);
+        lcdDrawText(hX, 163, hRng, COL_SOFT, COL_CARD, 1, hLen);
+
+        // 各自独立归一化纵轴，保持平滑线居中
+        if (maxT - minT < 10) {
+            int32_t mid = (minT + maxT) / 2;
+            minT = mid - 5;
+            maxT = mid + 5;
+        }
+        if (maxH - minH < 10) {
+            int32_t mid = (minH + maxH) / 2;
+            minH = mid - 5;
+            maxH = mid + 5;
+        }
+        int32_t spanT = (maxT > minT) ? (maxT - minT) : 1;
+        int32_t spanH = (maxH > minH) ? (maxH - minH) : 1;
+
+        // 先画湿度折线 (天蓝)
+        bool prevValid = false;
+        int16_t prevX = 0, prevY = 0;
+        for (uint8_t i = 0; i < cnt; i++) {
+            uint16_t co2 = 0, humi = 0;
+            int16_t temp = 0;
+            uint8_t mask = 0;
+            if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+                prevValid = false;
+                continue;
+            }
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
+            int32_t norm = (((int32_t)humi - minH) * (GH - 8)) / spanH;
+            if (norm < 0) norm = 0;
+            if (norm > GH - 8) norm = GH - 8;
+            int16_t py = (int16_t)(GY + GH - 5 - norm);
+            if (prevValid) drawThinSegment(prevX, prevY, px, py, COL_SKY);
+            else lcdFillRect((uint16_t)px, (uint16_t)py, 1, 1, COL_SKY);
+            prevX = px; prevY = py; prevValid = true;
+        }
+
+        // 再画温度折线 (琥珀橙)
+        prevValid = false;
+        for (uint8_t i = 0; i < cnt; i++) {
+            uint16_t co2 = 0, humi = 0;
+            int16_t temp = 0;
+            uint8_t mask = 0;
+            if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+                prevValid = false;
+                continue;
+            }
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
+            int32_t norm = (((int32_t)temp - minT) * (GH - 8)) / spanT;
+            if (norm < 0) norm = 0;
+            if (norm > GH - 8) norm = GH - 8;
+            int16_t py = (int16_t)(GY + GH - 5 - norm);
+            if (prevValid) drawThinSegment(prevX, prevY, px, py, COL_AMBER);
+            else lcdFillRect((uint16_t)px, (uint16_t)py, 1, 1, COL_AMBER);
+            prevX = px; prevY = py; prevValid = true;
+        }
+        return;
+    }
+
+    // --- 3. CO2 统计图 ---
+    lcdDrawText(16, 163, "CO2", COLOR_WHITE, COL_CARD, 1, 4);
+
     int32_t minV = 0;
     int32_t maxV = 0;
     bool hasAny = false;
@@ -159,14 +283,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         int16_t temp = 0;
         uint8_t mask = 0;
         if (!core.getTrendAt(i, co2, temp, humi, mask)) continue;
+        if ((mask & env_core::TREND_VALID_CO2) == 0) continue;
 
-        bool ok = (s_trendCh == TREND_CO2)
-                      ? ((mask & env_core::TREND_VALID_CO2) != 0)
-                      : ((mask & env_core::TREND_VALID_TRH) != 0);
-        if (!ok) continue;
-
-        int32_t v = (s_trendCh == TREND_CO2) ? (int32_t)co2
-                                             : ((s_trendCh == TREND_TEMP) ? (int32_t)temp : (int32_t)humi);
+        int32_t v = (int32_t)co2;
         if (!hasAny) {
             minV = maxV = v;
             hasAny = true;
@@ -178,34 +297,22 @@ static void drawTrendCard(const env_core::EnvCore& core) {
 
     char rngBuf[28];
     if (!hasAny) {
-        snprintf(rngBuf, sizeof(rngBuf), "K0:CH  K1:DIAG");
-        lcdDrawText(220, 163, rngBuf, COL_MUTED, COL_CARD, 1, 15);
+        const char* emptyCo2 = "PPM:--";
+        uint16_t eLen = (uint16_t)strlen(emptyCo2);
+        lcdDrawText((uint16_t)(304 - eLen * 6), 163, emptyCo2, COL_SOFT, COL_CARD, 1, eLen);
         lcdDrawText(92, 191, "WAITING FOR SAMPLES", COL_MUTED, COL_TRACK, 1, 20);
         return;
     }
 
-    if (s_trendCh == TREND_CO2) {
-        snprintf(rngBuf, sizeof(rngBuf), "min:%ld  max:%ld", (long)minV, (long)maxV);
-    } else if (s_trendCh == TREND_TEMP) {
-        char b1[8], b2[8];
-        formatSignedTenth((int16_t)minV, b1, sizeof(b1));
-        formatSignedTenth((int16_t)maxV, b2, sizeof(b2));
-        snprintf(rngBuf, sizeof(rngBuf), "min:%s  max:%sC", b1, b2);
-    } else {
-        snprintf(rngBuf, sizeof(rngBuf), "min:%ld.%1ld  max:%ld.%1ld%%",
-                 (long)(minV / 10), (long)(minV % 10),
-                 (long)(maxV / 10), (long)(maxV % 10));
-    }
+    snprintf(rngBuf, sizeof(rngBuf), "PPM:%ld-%ld", (long)minV, (long)maxV);
     uint16_t rngLen = (uint16_t)strlen(rngBuf);
-    uint16_t rngX = (rngLen * 6 < 184) ? (uint16_t)(304 - rngLen * 6) : 120;
+    uint16_t rngX = (rngLen * 6 < 240) ? (uint16_t)(304 - rngLen * 6) : 64;
     lcdDrawText(rngX, 163, rngBuf, COL_SOFT, COL_CARD, 1, rngLen);
 
-    // Pad vertical range so flat lines stay centered
-    int32_t pad = (s_trendCh == TREND_CO2) ? 50 : 10;
-    if (maxV - minV < pad) {
+    if (maxV - minV < 50) {
         int32_t mid = (minV + maxV) / 2;
-        minV = mid - pad / 2;
-        maxV = mid + pad / 2;
+        minV = mid - 25;
+        maxV = mid + 25;
     }
     int32_t span = maxV - minV;
     if (span <= 0) span = 1;
@@ -217,21 +324,12 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         uint16_t co2 = 0, humi = 0;
         int16_t temp = 0;
         uint8_t mask = 0;
-        if (!core.getTrendAt(i, co2, temp, humi, mask)) {
-            prevValid = false;
-            continue;
-        }
-        bool ok = (s_trendCh == TREND_CO2)
-                      ? ((mask & env_core::TREND_VALID_CO2) != 0)
-                      : ((mask & env_core::TREND_VALID_TRH) != 0);
-        if (!ok) {
-            // Break line cleanly across gaps (never interpolate to 0)
+        if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_CO2) == 0)) {
             prevValid = false;
             continue;
         }
 
-        int32_t v = (s_trendCh == TREND_CO2) ? (int32_t)co2
-                                             : ((s_trendCh == TREND_TEMP) ? (int32_t)temp : (int32_t)humi);
+        int32_t v = (int32_t)co2;
         int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
         int32_t norm = ((v - minV) * (GH - 8)) / span;
         if (norm < 0) norm = 0;
@@ -239,17 +337,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         int16_t py = (int16_t)(GY + GH - 5 - norm);
 
         if (prevValid) {
-            drawThickSegment(prevX, prevY, px, py, lineCol);
+            drawThinSegment(prevX, prevY, px, py, COL_SOFT);
         } else {
-            lcdFillRect((uint16_t)px, (uint16_t)py, 2, 2, lineCol);
+            lcdFillRect((uint16_t)px, (uint16_t)py, 1, 1, COL_SOFT);
         }
         prevX = px;
         prevY = py;
         prevValid = true;
-    }
-
-    if (prevValid) {
-        lcdFillRect((uint16_t)(prevX - 1), (uint16_t)(prevY - 1), 3, 3, COLOR_WHITE);
     }
 }
 
@@ -295,7 +389,7 @@ static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
 } // namespace
 
 void envUiInit() {
-    s_trendCh     = TREND_CO2;
+    s_trendCh     = TREND_TRH;
     s_diagMode    = false;
     s_forceRedraw = true;
     s_lastState   = 0xFF;
@@ -314,6 +408,30 @@ void envUiCycleTrendChannel() {
 void envUiToggleDiagMode() {
     s_diagMode    = !s_diagMode;
     s_forceRedraw = true;
+}
+
+bool envUiHandleTouch(uint16_t x, uint16_t y) {
+    TrendChannel target = s_trendCh;
+    bool hit = false;
+
+    if (y >= 20 && y <= 92 && x >= 4 && x <= 315) {
+        target = TREND_TRH;
+        hit = true;
+    } else if (y >= 93 && y <= 156 && x >= 4 && x <= 159) {
+        target = TREND_CO2;
+        hit = true;
+    } else if (y >= 93 && y <= 156 && x >= 160 && x <= 315) {
+        target = TREND_PM;
+        hit = true;
+    }
+
+    if (!hit) return false;
+    if (s_trendCh == target && !s_diagMode) return false;
+
+    s_trendCh     = target;
+    s_diagMode    = false;
+    s_forceRedraw = true;
+    return true;
 }
 
 void envUiDrawStatic(bool pcOnline) {
@@ -405,27 +523,28 @@ void envUiUpdate(const env_core::EnvCore& core,
     char hStr[10];
     if (trhOk) {
         formatSignedTenth(s.tempX10, tStr, sizeof(tStr));
-        snprintf(hStr, sizeof(hStr), "%u.%1u%%", (unsigned)(s.humiX10 / 10), (unsigned)(s.humiX10 % 10));
+        snprintf(hStr, sizeof(hStr), "%u.%1u", (unsigned)(s.humiX10 / 10), (unsigned)(s.humiX10 % 10));
     } else {
         snprintf(tStr, sizeof(tStr), "--.-");
-        snprintf(hStr, sizeof(hStr), "--.-%%");
+        snprintf(hStr, sizeof(hStr), "--.-");
     }
     lcdFillRect(16, 51, 140, 28, COL_CARD);
     uint16_t tCol = trhOk ? COLOR_WHITE : COL_MUTED;
     uint16_t tLen = (uint16_t)strlen(tStr);
     lcdDrawText(20, 54, tStr, tCol, COL_CARD, 3, tLen);
     uint16_t degX = (uint16_t)(20 + tLen * 18 + 3);
-    lcdDrawRect(degX, 55, 5, 5, trhOk ? COL_AMBER : COL_MUTED);
-    lcdDrawChar((uint16_t)(degX + 8), 54, 'C', tCol, COL_CARD, 3);
+    uint16_t degCol = trhOk ? COL_AMBER : COL_MUTED;
+    lcdDrawRect(degX, 55, 5, 5, degCol);
+    lcdDrawChar((uint16_t)(degX + 8), 54, 'C', degCol, COL_CARD, 3);
 
     lcdFillRect(170, 51, 136, 28, COL_CARD);
-    uint16_t hCol = trhOk ? COL_SKY : COL_MUTED;
-    lcdDrawText(174, 54, hStr, hCol, COL_CARD, 3, (uint16_t)strlen(hStr));
+    uint16_t hLen = (uint16_t)strlen(hStr);
+    lcdDrawText(174, 54, hStr, tCol, COL_CARD, 3, hLen);
+    lcdDrawChar((uint16_t)(174 + hLen * 18), 54, '%', trhOk ? COL_SKY : COL_MUTED, COL_CARD, 3);
 
     // 2. CO2 card (mid-left, w=150, h=61)
     bool co2Ok = (s.co2.state == env_core::ENV_OK);
     uint16_t cCol = co2Color(s.co2Ppm, co2Ok);
-    lcdFillRect(8, 95, 4, 59, cCol);
 
     char co2Buf[8];
     if (co2Ok) {
@@ -438,6 +557,13 @@ void envUiUpdate(const env_core::EnvCore& core,
     lcdDrawText(22, 119, co2Buf, cCol, COL_CARD, 3, cLen);
     uint16_t ppmX = (uint16_t)(22 + cLen * 18 + ((cLen >= 5) ? 3 : 5));
     lcdDrawText(ppmX, 126, "ppm", co2Ok ? COL_SOFT : COL_MUTED, COL_CARD, 2, 3);
+
+    // Highlight active card with bold gray border
+    drawCardBorder(8, 29, 304, 61, !s_diagMode && s_trendCh == TREND_TRH);
+    drawCardBorder(8, 94, 150, 61, !s_diagMode && s_trendCh == TREND_CO2);
+    lcdFillRect(8, 95, 4, 59, cCol);
+    drawCardBorder(162, 94, 150, 61, !s_diagMode && s_trendCh == TREND_PM);
+    lcdFillRect(162, 95, 3, 59, COL_MUTED);
 
     // 3. Bottom Trend / Diagnostics card
     if (s_diagMode) {

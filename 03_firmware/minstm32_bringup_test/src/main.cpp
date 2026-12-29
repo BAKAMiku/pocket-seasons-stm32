@@ -741,7 +741,7 @@ void loop() {
             }
         }
     } else if (g_app.page == PAGE_ENV) {
-        // 页面 6：KEY0 切换趋势通道 (CO2/TEMP/RH)，KEY1 切换诊断视图
+        // 页面 6：KEY0 切换趋势通道 (TEMP&RH/CO2/PM)，KEY1 切换诊断视图，触控点击三模块直切统计图
         bool k0Low = (digitalRead(PIN_KEY0) == LOW);
         if (k0Low != k0EnvLastRaw) {
             k0EnvLastRaw = k0Low;
@@ -764,6 +764,15 @@ void loop() {
             k1EnvStableLow = k1Low;
             if (k1EnvStableLow) {
                 envUiToggleDiagMode();
+                g_app.envDirty = true;
+            }
+        }
+
+        int16_t tapX = 0, tapY = 0;
+        if (touchPollClick(now, tapX, tapY)) {
+            if (!lcdIsBacklightOn()) {
+                lcdSetBacklight(true);
+            } else if (tapX >= 0 && tapY >= 0 && envUiHandleTouch((uint16_t)tapX, (uint16_t)tapY)) {
                 g_app.envDirty = true;
             }
         }
