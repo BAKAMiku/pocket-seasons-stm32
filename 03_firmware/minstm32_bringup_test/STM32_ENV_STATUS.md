@@ -1,7 +1,7 @@
 # STM32 开发板环境与状态快照（AI 接手上下文）
 
 > **文档定位**：专供个人开发与新接手 AI Agent 直接读取的 **正点原子 MiniSTM32 V3.5 硬件、工具链、烧录命令与最新固件状态快照**。  
-> **快照时间**：`2026-12-28`  
+> **快照时间**：`2026-12-29`  
 > **所属项目**：桌面四季（Pocket Seasons）— MiniSTM32 V3.5 整机主线（见根目录 [README.md](file:///e:/TMP/下载/学习/PCB/README.md) 与 [桌面四季_STM32整机指导手册.md](file:///e:/TMP/下载/学习/PCB/桌面四季_STM32整机指导手册.md)）
 
 ---
@@ -16,7 +16,7 @@
 | **板载外设** | `64Mb (8MB)` W25Q64 SPI Flash、`2Kb` AT24C02 EEPROM、RTC、`USB_232 (CH340)`、原生 `USB Slave`、3 按键（`KEY0/KEY1/WK_UP`）、`RESET` 硬件复位键、蓝色自锁 **`ON/OFF`** 硬件电源总开关、2 LED（`LED0` 红 / `LED1` 绿） |
 | **当前有线连接（方案 A）** | **单根 `USB_232 (CH340)` 数据线**（`VID_1A86&PID_7523`，典型 `COM3`），实现**免插拔一键串口烧录 + 实时通信合一**，且板载 `ON/OFF` 电源开关原生可用 |
 | **备用烧录器（方案 B）** | **ST-Link V2**（`USB\VID_0483&PID_3748`，Windows 驱动已就绪；接 20-Pin JTAG 座 `Pin7=SWDIO`, `Pin9=SWCLK`, `Pin4/20=GND` 用于单步调试或救砖） |
-| **待扩展模块** | 按指导手册分 4 阶段接入：`SCD40`（CO₂/温湿度）→ `ESP32-C3`（Wi-Fi 串口桥）→ `PMS5003`（PM2.5/PM10）→ 内置电池电源路径模块 |
+| **待扩展模块** | 阶段 1 **`SCD40`（紫色无 LDO 版，CO₂/温湿度）已焊针接入 `P5` + `VOUT1 (3.3V)` 实测通过**；后续按手册推进 `ESP32-C3`（Wi-Fi 串口桥）→ `PMS5003`（PM2.5/PM10）→ 内置电池电源路径模块 |
 
 ---
 
@@ -67,7 +67,7 @@
 
 ## 4. 当前固件、Git 与 PC 伴侣端实况（实机运行 `v2.9.2` / 协议上报 `FW v2.9.0`）
 
-> **实机核验记录（2026-12-28）**：已通过 `minstm32_serial` (`COM3`) 烧录最新 **8 页 UI** 固件（含 **P8 俄罗斯方块**，遥控器左旋 90° 横握：`UP→左移`、`DOWN→右移`、`RIGHT→旋转`、`LEFT→软降`、`BACK/8/0/ALIENTEK→硬降`、`PLAY→开始/暂停/继续/重开`、`DELETE→立即重开`）；主机端 `test_tetris_core`（4/4）、`test_ir_nec_replay`（6/6）、`test_env_core_replay`（7/7）与 Python `test_protocol`（3/3）全部通过；`read_ir_diag.py --port COM3` 握手正常（`PAGE : P1/8 | PA1=HIGH`）。板载红外 `PA1 (TIM5_CH2)` 32 位时间戳修复实机全键测试 **`F=19, R=12, E=0, GLT=0, EDG=1309`**；第 6 页空板实测 `P5 (PC11/PC12)` **`0x50(EEP):ACK`**、**`0x62(SCD):NACK`**；`SERIAL_RX_BUFFER_SIZE=512` 与 `DEV_INFO` 重启即时补推已生效。  
+> **实机核验记录（2026-12-29）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 对 `3V3` 上拉 `PC11 = 4.7 kΩ` / `PC12 = 4.7 kΩ`、空闲电平 `3.3 V`，`P4` 拔帽后 `RXD/PA9` 与 `TXD/PA10` 彻底隔离（`TBD-03` 通过）；紫色无 LDO **SCD40** 排针背面焊接并接入 `VOUT1 (3.3V/GND)` 与 `P5 (PC11/PC12)` 后上电正常，`0x62` 读数与屏幕刷新正常，塑料袋呼气高浓度测试峰值达 **`8000 ppm`**（阶段 1 / `TBD-02` 实机通过）。此前 2026-12-28 已烧录 8 页 UI 固件（含 P8 俄罗斯方块），主机端单元测试与 `PA1` 红外解码（`F=19, R=12, E=0, GLT=0`）全通过。  
 > **Git / GitHub 状态（2026-12-28）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；当前唯一长期分支 **`main`**（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；`feat/tetris`、`feat/cyber-aquarium`、`坦克大战` 均已合入 `main` 并清理。日常遵循 GitHub Flow（新建英文 `feat/`/`fix/` 短命分支 → 实测 → 合回 `main` → 删分支）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
@@ -128,4 +128,4 @@ Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup
 2. **板载红外遥控与坦克大战**：✅ 已完成（32 位 `TIM5` 时间戳修复实测 `F=19/R=12/E=0/GLT=0`、P7 电池/键位诊断 UI、`read_ir_diag.py` 抓包工具、P7 点击进入坦克大战，已合入 `main` 并打标签 `v2.9.1`）。
 3. **P8 俄罗斯方块**：✅ 已完成（`PAGE_TETRIS = 7`, `PAGE_COUNT = 8`，`tetris_core` 4/4 主机测试通过，20×10 局部脏矩形低 CPU 渲染，遥控器左旋 90° 横握映射，`COM3` 烧录验证通过并已合入 `main`）。
 4. **阶段 2（Wi-Fi）**：抽出 `pc_monitor.py` 传输层支持局域网 TLS/TCP 连接 ESP32-C3 无线串口桥；实测并增大 STM32 串口接收缓冲应对 603 B 切页突发；按需评估 `0x83` 环境上报。
-5. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。
+5. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。目前 [02_mechanical/pocket_seasons_3d_draft.html](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_3d_draft.html) 与 [02_mechanical/pocket_seasons_draft.scad](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_draft.scad) 已更新至 **`v1.1` 外壳预留版**（已按外部评审修正 SCD40 净空、PM 进排风隔板，并提前预留机顶 SD 导向槽+防尘盲盖与右上麦克风声学位；录音/SD 内部硬件实现暂缓待定）。
