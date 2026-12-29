@@ -42,6 +42,7 @@ enum TrendChannel : uint8_t {
 };
 
 static TrendChannel s_trendCh     = TREND_TRH;
+static bool         s_trend24h    = false;
 static bool         s_diagMode    = false;
 static bool         s_forceRedraw = true;
 static uint8_t      s_lastState   = 0xFF;
@@ -111,7 +112,8 @@ static void formatSignedTenth(int16_t valX10, char* out, size_t cap) {
     snprintf(out, cap, "%s%ld.%1ld", neg ? "-" : "", (long)(absV / 10), (long)(absV % 10));
 }
 
-static uint32_t calcSnapshotSig(const env_core::EnvSnapshot& s, uint32_t ageSec) {
+static uint32_t calcSnapshotSig(const env_core::EnvCore& core, uint32_t ageSec) {
+    const env_core::EnvSnapshot& s = core.snapshot();
     uint32_t h = 2166136261UL;
     auto mix = [&](uint32_t v) { h ^= v; h *= 16777619UL; };
     mix(s.co2Ppm);
@@ -127,8 +129,12 @@ static uint32_t calcSnapshotSig(const env_core::EnvSnapshot& s, uint32_t ageSec)
     mix(s.diag.recoverCount);
     mix(s.trendHead);
     mix(s.trendCount);
+    mix(s.trend24hHead);
+    mix(s.trend24hCount);
+    mix(core.getTrend24hCount());
     mix(ageSec);
     mix((uint8_t)s_trendCh);
+    mix(s_trend24h ? 1u : 0u);
     mix(s_diagMode ? 1u : 0u);
     return h;
 }
@@ -149,11 +155,28 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         lcdFillRect(GX + dx, GY + GH / 2, 4, 1, COL_GRID);
     }
 
-    uint8_t cnt = s.trendCount;
+    const uint8_t cnt    = s_trend24h ? core.getTrend24hCount() : s.trendCount;
+    const uint8_t maxPts = s_trend24h ? env_core::TREND_24H_LEN : env_core::TREND_LEN;
+
+    auto readPoint = [&](uint8_t idx, uint16_t& co2, int16_t& temp, uint16_t& humi, uint8_t& mask) -> bool {
+        if (s_trend24h) {
+            env_core::Trend24hSlot slot{};
+            if (!core.getTrend24hAt(idx, slot)) return false;
+            co2  = slot.co2Ppm;
+            temp = slot.tempX10;
+            humi = slot.humiX10;
+            mask = slot.validMask;
+            return true;
+        }
+        return core.getTrendAt(idx, co2, temp, humi, mask);
+    };
 
     // --- 1. PM2.5 / PM10 预留统计图 ---
     if (s_trendCh == TREND_PM) {
-        lcdDrawText(16, 163, "PM2.5/PM10", COLOR_WHITE, COL_CARD, 1, 12);
+        lcdDrawText(16, 163, "PM2.5/PM10", COLOR_WHITE, COL_CARD, 1, 10);
+        if (s_trend24h) {
+            lcdDrawText(82, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
+        }
         const char* pmRng = "2.5:--  10:--";
         uint16_t pmLen = (uint16_t)strlen(pmRng);
         lcdDrawText((uint16_t)(304 - pmLen * 6), 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
@@ -166,6 +189,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         lcdDrawText(16, 163, "T", COL_AMBER, COL_CARD, 1, 1);
         lcdDrawText(22, 163, "/", COL_MUTED, COL_CARD, 1, 1);
         lcdDrawText(28, 163, "RH", COL_SKY, COL_CARD, 1, 2);
+        if (s_trend24h) {
+            lcdDrawText(46, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
+        }
 
         int32_t minT = 0, maxT = 0;
         int32_t minH = 0, maxH = 0;
@@ -175,7 +201,7 @@ static void drawTrendCard(const env_core::EnvCore& core) {
             uint16_t co2 = 0, humi = 0;
             int16_t temp = 0;
             uint8_t mask = 0;
-            if (!core.getTrendAt(i, co2, temp, humi, mask)) continue;
+            if (!readPoint(i, co2, temp, humi, mask)) continue;
             if ((mask & env_core::TREND_VALID_TRH) == 0) continue;
 
             if (!hasAny) {
@@ -208,9 +234,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
 
         uint16_t tLen = (uint16_t)strlen(tRng);
         uint16_t hLen = (uint16_t)strlen(hRng);
-        uint16_t hX = (hLen * 6 < 240) ? (uint16_t)(304 - hLen * 6) : 64;
+        uint16_t hX = (hLen * 6 < 230) ? (uint16_t)(304 - hLen * 6) : 74;
         uint16_t tW = (uint16_t)(tLen * 6);
-        uint16_t tX = (hX > tW + 8) ? (uint16_t)(hX - tW - 8) : 46;
+        uint16_t tX = (hX > tW + 8) ? (uint16_t)(hX - tW - 8) : 68;
         lcdDrawText(tX, 163, tRng, COL_SOFT, COL_CARD, 1, tLen);
         lcdDrawText(hX, 163, hRng, COL_SOFT, COL_CARD, 1, hLen);
 
@@ -235,11 +261,11 @@ static void drawTrendCard(const env_core::EnvCore& core) {
             uint16_t co2 = 0, humi = 0;
             int16_t temp = 0;
             uint8_t mask = 0;
-            if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+            if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
                 prevValid = false;
                 continue;
             }
-            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
             int32_t norm = (((int32_t)humi - minH) * (GH - 8)) / spanH;
             if (norm < 0) norm = 0;
             if (norm > GH - 8) norm = GH - 8;
@@ -255,11 +281,11 @@ static void drawTrendCard(const env_core::EnvCore& core) {
             uint16_t co2 = 0, humi = 0;
             int16_t temp = 0;
             uint8_t mask = 0;
-            if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+            if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
                 prevValid = false;
                 continue;
             }
-            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
             int32_t norm = (((int32_t)temp - minT) * (GH - 8)) / spanT;
             if (norm < 0) norm = 0;
             if (norm > GH - 8) norm = GH - 8;
@@ -272,7 +298,10 @@ static void drawTrendCard(const env_core::EnvCore& core) {
     }
 
     // --- 3. CO2 统计图 ---
-    lcdDrawText(16, 163, "CO2", COLOR_WHITE, COL_CARD, 1, 4);
+    lcdDrawText(16, 163, "CO2", COLOR_WHITE, COL_CARD, 1, 3);
+    if (s_trend24h) {
+        lcdDrawText(40, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
+    }
 
     int32_t minV = 0;
     int32_t maxV = 0;
@@ -282,7 +311,7 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         uint16_t co2 = 0, humi = 0;
         int16_t temp = 0;
         uint8_t mask = 0;
-        if (!core.getTrendAt(i, co2, temp, humi, mask)) continue;
+        if (!readPoint(i, co2, temp, humi, mask)) continue;
         if ((mask & env_core::TREND_VALID_CO2) == 0) continue;
 
         int32_t v = (int32_t)co2;
@@ -324,13 +353,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         uint16_t co2 = 0, humi = 0;
         int16_t temp = 0;
         uint8_t mask = 0;
-        if (!core.getTrendAt(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_CO2) == 0)) {
+        if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_CO2) == 0)) {
             prevValid = false;
             continue;
         }
 
         int32_t v = (int32_t)co2;
-        int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (env_core::TREND_LEN - 1));
+        int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
         int32_t norm = ((v - minV) * (GH - 8)) / span;
         if (norm < 0) norm = 0;
         if (norm > GH - 8) norm = GH - 8;
@@ -390,6 +419,7 @@ static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
 
 void envUiInit() {
     s_trendCh     = TREND_TRH;
+    s_trend24h    = false;
     s_diagMode    = false;
     s_forceRedraw = true;
     s_lastState   = 0xFF;
@@ -411,6 +441,17 @@ void envUiToggleDiagMode() {
 }
 
 bool envUiHandleTouch(uint16_t x, uint16_t y) {
+    // 点击底部折线图区域：切换 实时 / 24H 统计图
+    if (y >= 158 && y <= 221 && x >= 4 && x <= 315) {
+        if (s_diagMode) {
+            s_diagMode = false;
+        } else {
+            s_trend24h = !s_trend24h;
+        }
+        s_forceRedraw = true;
+        return true;
+    }
+
     TrendChannel target = s_trendCh;
     bool hit = false;
 
@@ -504,7 +545,7 @@ void envUiUpdate(const env_core::EnvCore& core,
     }
 
     uint32_t ageSec = s.co2.everValid ? ((uint32_t)(nowMs - s.co2.lastValidMs) / 1000UL) : 0UL;
-    uint32_t sig = calcSnapshotSig(s, s_diagMode ? ageSec : 0UL);
+    uint32_t sig = calcSnapshotSig(core, s_diagMode ? ageSec : 0UL);
 
     if (!s_forceRedraw && sig == s_lastSig) {
         return;

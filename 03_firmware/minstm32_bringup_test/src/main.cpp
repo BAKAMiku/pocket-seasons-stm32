@@ -554,8 +554,8 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
 void setup() {
     pinMode(PIN_LED_RED, OUTPUT);
     pinMode(PIN_LED_GREEN, OUTPUT);
-    digitalWrite(PIN_LED_RED, HIGH);  // 红灯常灭
-    digitalWrite(PIN_LED_GREEN, LOW); // 绿灯点亮
+    digitalWrite(PIN_LED_RED, HIGH);   // 红灯常灭
+    digitalWrite(PIN_LED_GREEN, HIGH); // 绿灯默认熄灭（每 60 秒闪 10ms）
 
     Serial.begin(115200);
     Serial1.begin(115200);
@@ -657,15 +657,35 @@ void loop() {
         g_app.envDirty = true;
     }
 
-    // 3. 绿灯亮 50ms、灭 1000ms 循环代表程序运行；红灯(DS0)平时常灭，收到红外时亮 25ms
+    // 3. 绿灯每 60 秒闪烁 10ms 代表程序运行（夜间降亮度）；红灯(DS0)平时常灭，收到红外时亮 25ms
     if (g_irRedLedActive && ((uint32_t)(now - g_irRedLedStartMs) < 25UL)) {
         digitalWrite(PIN_LED_RED, LOW);
     } else {
         g_irRedLedActive = false;
         digitalWrite(PIN_LED_RED, HIGH);
     }
-    uint32_t ledPhase = now % 1050UL;
-    digitalWrite(PIN_LED_GREEN, (ledPhase < 50UL) ? LOW : HIGH);
+    static bool     s_greenLedInit    = false;
+    static bool     s_greenLedOn      = false;
+    static uint32_t s_greenLedNextMs  = 0;
+    static uint32_t s_greenLedOnStart = 0;
+    if (!s_greenLedInit) {
+        // 开机先闪 10ms 确认存活，此后每 60s 必闪一次 10ms（避免模数窄窗口被单帧耗时跳过）
+        s_greenLedInit    = true;
+        s_greenLedOn      = true;
+        s_greenLedOnStart = now;
+        s_greenLedNextMs  = now + 60000UL;
+        digitalWrite(PIN_LED_GREEN, LOW);
+    } else if (s_greenLedOn) {
+        if ((uint32_t)(now - s_greenLedOnStart) >= 10UL) {
+            s_greenLedOn = false;
+            digitalWrite(PIN_LED_GREEN, HIGH);
+        }
+    } else if ((int32_t)(now - s_greenLedNextMs) >= 0) {
+        s_greenLedOn      = true;
+        s_greenLedOnStart = now;
+        s_greenLedNextMs  = now + 60000UL;
+        digitalWrite(PIN_LED_GREEN, LOW);
+    }
 
     // 4. 按键交互
     //    - WK_UP : 30ms 防抖 + 上升沿单次触发向后翻页（长按不持续切换）
