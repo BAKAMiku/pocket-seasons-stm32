@@ -5,8 +5,13 @@ import unittest
 from protocol import (
     Cmd,
     DevEventType,
+    ENV_STATUS_CO2_VALID,
+    ENV_STATUS_DEMO,
+    ENV_STATUS_PM_VALID,
+    ENV_STATUS_TRH_VALID,
     FrameParser,
     build_display_ctrl,
+    build_env_telemetry,
     build_heartbeat,
     build_markets,
     build_media_meta,
@@ -18,6 +23,7 @@ from protocol import (
     encode_frame,
     parse_dev_event,
     parse_dev_info,
+    parse_env_telemetry,
 )
 
 
@@ -88,6 +94,54 @@ class TestSSOTProtocol(unittest.TestCase):
         frames = parser.feed(good[4:])
         self.assertEqual(len(frames), 1)
         self.assertEqual(frames[0].seq, 10)
+
+    def test_env_telemetry_golden_vector_and_invalid_mask(self) -> None:
+        golden = bytes.fromhex("AA 55 01 83 2A 0C 00 01 07 0C 00 16 00 8A 02 DD FF C8 01 26 61")
+        built = build_env_telemetry(
+            seq=0x2A,
+            status=ENV_STATUS_PM_VALID | ENV_STATUS_CO2_VALID | ENV_STATUS_TRH_VALID,
+            pm25=12,
+            pm10=22,
+            co2_ppm=650,
+            temp_x10=-35,
+            humi_x10=456,
+        )
+        self.assertEqual(built, golden)
+
+        parser = FrameParser()
+        frames = parser.feed(golden)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].cmd, Cmd.ENV_TELEMETRY)
+        env = parse_env_telemetry(frames[0].payload)
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertTrue(env.pm_valid and env.co2_valid and env.trh_valid)
+        self.assertFalse(env.is_demo)
+        self.assertEqual((env.pm25, env.pm10, env.co2_ppm), (12, 22, 650))
+        self.assertEqual((env.temp_c, env.humi_rh), (-3.5, 45.6))
+
+        # Invalid channels return None, unknown ver or wrong length rejected
+        partial_frame = build_env_telemetry(
+            seq=3,
+            status=ENV_STATUS_CO2_VALID | ENV_STATUS_DEMO,
+            pm25=50,
+            pm10=80,
+            co2_ppm=900,
+            temp_x10=250,
+            humi_x10=500,
+        )
+        f2 = parser.feed(partial_frame)[0]
+        env2 = parse_env_telemetry(f2.payload)
+        assert env2 is not None
+        self.assertTrue(env2.co2_valid and env2.is_demo)
+        self.assertFalse(env2.pm_valid or env2.trh_valid)
+        self.assertEqual(env2.co2_ppm, 900)
+        self.assertIsNone(env2.pm25)
+        self.assertIsNone(env2.temp_c)
+        self.assertIsNone(env2.humi_rh)
+
+        self.assertIsNone(parse_env_telemetry(b"\x02" + f2.payload[1:]))
+        self.assertIsNone(parse_env_telemetry(f2.payload[:-1]))
 
 
 if __name__ == "__main__":

@@ -189,6 +189,38 @@ void sendDevInfo(Stream& port, uint8_t& seq, uint8_t major, uint8_t minor, uint8
     sendFrame(port, CMD_DEV_INFO, seq++, payload, sizeof(payload));
 }
 
+void sendEnvTelemetry(Stream& port,
+                      uint8_t& seq,
+                      uint8_t statusMask,
+                      uint16_t pm25,
+                      uint16_t pm10,
+                      uint16_t co2Ppm,
+                      int16_t tempX10,
+                      uint16_t humiX10) {
+    const uint8_t status = static_cast<uint8_t>(statusMask & 0x0Fu);
+    const uint16_t outPm25 = (status & ENV_STATUS_PM_VALID) ? pm25 : 0u;
+    const uint16_t outPm10 = (status & ENV_STATUS_PM_VALID) ? pm10 : 0u;
+    const uint16_t outCo2  = (status & ENV_STATUS_CO2_VALID) ? co2Ppm : 0u;
+    const uint16_t outTemp = (status & ENV_STATUS_TRH_VALID) ? static_cast<uint16_t>(tempX10) : 0u;
+    const uint16_t outHumi = (status & ENV_STATUS_TRH_VALID) ? humiX10 : 0u;
+
+    uint8_t payload[12] = {
+        ENV_TELEMETRY_VER,
+        status,
+        static_cast<uint8_t>(outPm25 & 0xFFu),
+        static_cast<uint8_t>((outPm25 >> 8) & 0xFFu),
+        static_cast<uint8_t>(outPm10 & 0xFFu),
+        static_cast<uint8_t>((outPm10 >> 8) & 0xFFu),
+        static_cast<uint8_t>(outCo2 & 0xFFu),
+        static_cast<uint8_t>((outCo2 >> 8) & 0xFFu),
+        static_cast<uint8_t>(outTemp & 0xFFu),
+        static_cast<uint8_t>((outTemp >> 8) & 0xFFu),
+        static_cast<uint8_t>(outHumi & 0xFFu),
+        static_cast<uint8_t>((outHumi >> 8) & 0xFFu),
+    };
+    sendFrame(port, CMD_ENV_TELEMETRY, seq++, payload, sizeof(payload));
+}
+
 bool isValidPcCommandFrame(const Frame& f) {
     if (f.ver != PROTO_VER || f.len > MAX_PAYLOAD) {
         return false;

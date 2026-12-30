@@ -9,3 +9,7 @@ cryptography>=41.0
 pycaw>=20240210
 comtypes>=1.4.0
 winsdk>=1.0.0b10
+
+# Windows 桌面伴侣 GUI（系统托盘 + 24h 多轴趋势图）
+PySide6-Essentials>=6.6.0
+pyqtgraph>=0.13.7

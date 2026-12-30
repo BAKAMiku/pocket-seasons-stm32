@@ -32,7 +32,8 @@ class Cmd(IntEnum):
     GET_DIAG = 0x0B      # PC -> 设备（按需查询当前设备/红外诊断快照）
     DEV_EVENT = 0x81     # 设备 -> PC
     DEV_INFO = 0x82      # 设备 -> PC
-    IR_DIAG = 0x84       # 设备 -> PC（红外接收状态与原始脉冲诊断，0x83 预留给环境数据）
+    ENV_TELEMETRY = 0x83 # 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
+    IR_DIAG = 0x84       # 设备 -> PC（红外接收状态与原始脉冲诊断）
     IR_PULSES = 0x85     # 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
 
 
@@ -60,6 +61,28 @@ class DevInfo:
     proto_ver: int
     width: int
     height: int
+
+
+ENV_TELEMETRY_VER = 1
+ENV_STATUS_PM_VALID = 0x01
+ENV_STATUS_CO2_VALID = 0x02
+ENV_STATUS_TRH_VALID = 0x04
+ENV_STATUS_DEMO = 0x08
+
+
+@dataclass
+class EnvTelemetry:
+    ver: int
+    status: int
+    pm_valid: bool
+    co2_valid: bool
+    trh_valid: bool
+    is_demo: bool
+    pm25: Optional[int]
+    pm10: Optional[int]
+    co2_ppm: Optional[int]
+    temp_c: Optional[float]
+    humi_rh: Optional[float]
 
 
 @dataclass
@@ -344,6 +367,53 @@ def parse_dev_event(payload: bytes) -> Optional[DevEvent]:
     if len(payload) < 2:
         return None
     return DevEvent(payload[0], payload[1])
+
+
+def build_env_telemetry(
+    seq: int,
+    status: int,
+    pm25: int = 0,
+    pm10: int = 0,
+    co2_ppm: int = 0,
+    temp_x10: int = 0,
+    humi_x10: int = 0,
+    ver: int = ENV_TELEMETRY_VER,
+) -> bytes:
+    """打包 CMD_ENV_TELEMETRY (0x83) 12B 负载（主要用于单元测试与回环仿真）。"""
+    st = int(status) & 0x0F
+    out_pm25 = int(pm25) & 0xFFFF if (st & ENV_STATUS_PM_VALID) else 0
+    out_pm10 = int(pm10) & 0xFFFF if (st & ENV_STATUS_PM_VALID) else 0
+    out_co2 = int(co2_ppm) & 0xFFFF if (st & ENV_STATUS_CO2_VALID) else 0
+    out_temp = max(-32768, min(32767, int(temp_x10))) if (st & ENV_STATUS_TRH_VALID) else 0
+    out_humi = int(humi_x10) & 0xFFFF if (st & ENV_STATUS_TRH_VALID) else 0
+    payload = struct.pack("<BBHHHhH", int(ver) & 0xFF, st, out_pm25, out_pm10, out_co2, out_temp, out_humi)
+    return encode_frame(Cmd.ENV_TELEMETRY, seq, payload)
+
+
+def parse_env_telemetry(payload: bytes) -> Optional[EnvTelemetry]:
+    """解析 CMD_ENV_TELEMETRY (0x83) 固定 12B 小端负载（对齐 SSOT §4.2）。"""
+    if len(payload) != 12:
+        return None
+    ver, status, pm25, pm10, co2_ppm, temp_x10, humi_x10 = struct.unpack("<BBHHHhH", payload)
+    if ver != ENV_TELEMETRY_VER:
+        return None
+    pm_valid = bool(status & ENV_STATUS_PM_VALID)
+    co2_valid = bool(status & ENV_STATUS_CO2_VALID)
+    trh_valid = bool(status & ENV_STATUS_TRH_VALID)
+    is_demo = bool(status & ENV_STATUS_DEMO)
+    return EnvTelemetry(
+        ver=ver,
+        status=status,
+        pm_valid=pm_valid,
+        co2_valid=co2_valid,
+        trh_valid=trh_valid,
+        is_demo=is_demo,
+        pm25=pm25 if pm_valid else None,
+        pm10=pm10 if pm_valid else None,
+        co2_ppm=co2_ppm if co2_valid else None,
+        temp_c=round(temp_x10 / 10.0, 1) if trh_valid else None,
+        humi_rh=round(humi_x10 / 10.0, 1) if trh_valid else None,
+    )
 
 
 def build_get_diag(seq: int, topic: int = 0) -> bytes:

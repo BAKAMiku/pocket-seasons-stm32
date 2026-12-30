@@ -11,18 +11,28 @@
 
 ## 文件说明
 
-- `pc_monitor.py`：主力伴侣程序（串口自动探测 / 局域网 TCP & mTLS 无线桥连接、断线重连、多页数据推送、反向控音）。
+- `launch_companion.pyw` / `run_desktop_app.py` / `desktop_app/`：**Windows 桌面伴侣 App（PySide6 + PyQtGraph + SQLite）**，支持 Win10 系统托盘常驻、开机自启、24 小时同图多纵轴/归一化趋势图（温度/湿度/CO₂，离线缺口不补零、悬停准星读数、CSV 导出），并完整集成 PC 推送与反向控音。
+- `companion_engine.py`：可复用后台通信与推送引擎（Wi-Fi 无线桥 / 有线串口热切换、`0x81` 控音、`0x83` 环境遥测入库）。
+- `env_store.py`：SQLite WAL 历史数据库（默认 `%LOCALAPPDATA%\PocketSeasons\env_history.db`），支持长区间降采样与离线缺口 `NaN` 断线。
+- `app_config.py`：配置持久化与 Windows 注册表（`HKCU\...\Run`）开机自启管理。
+- `pc_monitor.py`：命令行版伴侣程序（串口自动探测 / 局域网 TCP & mTLS 无线桥连接、断线重连、多页数据推送、反向控音）。
 - `transport.py`：统一非阻塞字节流传输抽象（`SerialTransport` + `TcpTlsTransport`）。
 - `gen_mtls_certs.py`：阶段 2 本地 mTLS 双向认证自签证书生成工具（同时生成 ESP32-C3 `bridge_certs.h`）。
 - `data_feeds.py`：天气与金融行情网络数据源采集模块。
-- `protocol.py`：二进制紧凑帧编解码与 CRC-16/CCITT-FALSE 校验。
-- `test_protocol.py` / `test_handshake.py` / `test_feeds.py` / `test_transport_loopback.py`：协议、握手、数据源与无线桥回环单元测试。
+- `protocol.py`：二进制紧凑帧编解码与 CRC-16/CCITT-FALSE 校验（含 `0x83 CMD_ENV_TELEMETRY`）。
+- `test_protocol.py` / `test_env_store.py` / `test_handshake.py` / `test_feeds.py` / `test_transport_loopback.py`：协议、SQLite 存储、握手、数据源与无线桥回环单元测试。
 - `requirements.txt`：Python 依赖清单。
 
 ## 快速运行
 
 ```powershell
-# 1. 运行全部单元测试（含阶段 2 TCP/mTLS 603 B 突发回环测试）
+# 0. 启动 Windows 桌面伴侣 App（推荐日常：无黑框托盘常驻 + 24h 环境趋势图 + 自动推送 PC 数据）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\pythonw.exe' 'e:\TMP\下载\学习\PCB\04_pc_companion\launch_companion.pyw'
+
+# 0b. 调试模式启动桌面伴侣 App（带控制台输出；加 --minimized 可直接进托盘）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' 'e:\TMP\下载\学习\PCB\04_pc_companion\run_desktop_app.py'
+
+# 1. 运行全部单元测试（含 0x83 环境协议、SQLite WAL 存储与 TCP/mTLS 回环测试）
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -m unittest discover -s 'e:\TMP\下载\学习\PCB\04_pc_companion' -v
 
 # 2. 有线模式：自动探测 COM 口或指定串口启动

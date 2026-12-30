@@ -91,7 +91,7 @@
 | `0x0B` | PC → 设备 | `CMD_GET_DIAG` | ✅ 已实现 | 按需查询设备/红外诊断（`0..1 B` topic：`2` 返回 `0x85`，其余返回 `0x84`；仅原路回复，不接管/延长会话） |
 | `0x81` | 设备 → PC | `CMD_DEV_EVENT` | ✅ 已实现 | `uint8 event_type` + `uint8 mode`（媒体页按键/红外控音等，离线时停发） |
 | `0x82` | 设备 → PC | `CMD_DEV_INFO` | ✅ 已实现 | 严格 8 B：`fw_major/minor/patch/proto_ver` + `width/height`（握手回报，PC 端握手门禁必验） |
-| `0x83` | 设备 → PC | `CMD_ENV_TELEMETRY` | 📋 阶段 1/2 提案 | 版本 1、12 B 负载，含 PM / CO₂ / 温湿度三组有效位与演示标记；在线时每 5 s 上报，无效值填 0，日志按有效位留空 |
+| `0x83` | 设备 → PC | `CMD_ENV_TELEMETRY` | ✅ 已实现 | 固定 12 B 小端（`<BBHHHhH`）：`ver(1B)=1`、`status(1B)`（`bit0=PM`、`bit1=CO₂`、`bit2=温湿度`、`bit3=DEMO`）、`pm25`、`pm10`、`co2`、`temp_x10(int16)`、`humi_x10`；在线时每 5 s 上报，无效通道填 0，PC 端按有效位存 `NULL` 留缺口 |
 | `0x84` | 设备 → PC | `CMD_IR_DIAG` | ✅ 已实现 | 50 B 小端红外接收状态、计数、错误与最近帧诊断快照 |
 | `0x85` | 设备 → PC | `CMD_IR_PULSES` | ✅ 已实现 | `1 + N×2 B`（`N ≤ 96`），最近捕获的原始红外低/高电平脉宽抓包 |
 

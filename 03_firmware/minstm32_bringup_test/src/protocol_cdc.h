@@ -25,10 +25,11 @@ enum Cmd : uint8_t {
     CMD_MARKETS      = 0x09, // PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
     CMD_MARKETS_1Y   = 0x0A, // PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
     CMD_GET_DIAG     = 0x0B, // PC -> 设备（按需查询当前设备/红外诊断快照）
-    CMD_DEV_EVENT    = 0x81, // 设备 -> PC
-    CMD_DEV_INFO     = 0x82, // 设备 -> PC
-    CMD_IR_DIAG      = 0x84, // 设备 -> PC（红外接收状态与原始脉冲诊断，0x83 预留给环境数据）
-    CMD_IR_PULSES    = 0x85, // 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
+    CMD_DEV_EVENT     = 0x81, // 设备 -> PC
+    CMD_DEV_INFO      = 0x82, // 设备 -> PC
+    CMD_ENV_TELEMETRY = 0x83, // 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
+    CMD_IR_DIAG       = 0x84, // 设备 -> PC（红外接收状态与原始脉冲诊断）
+    CMD_IR_PULSES     = 0x85, // 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
 };
 
 // 设备上报事件类型（SSOT §7.2）
@@ -134,9 +135,24 @@ private:
     uint32_t lastCommMs_;
 };
 
+// CMD_ENV_TELEMETRY (0x83) 固定 12B 负载版本与有效位掩码（对齐 SSOT §4.2）
+constexpr uint8_t ENV_TELEMETRY_VER       = 1;
+constexpr uint8_t ENV_STATUS_PM_VALID     = 0x01;
+constexpr uint8_t ENV_STATUS_CO2_VALID    = 0x02;
+constexpr uint8_t ENV_STATUS_TRH_VALID    = 0x04;
+constexpr uint8_t ENV_STATUS_DEMO         = 0x08;
+
 // 向任意 Arduino Stream（Serial USB CDC 或 Serial1 USART1）发送协议帧
 void sendFrame(Stream& port, uint8_t cmd, uint8_t seq, const uint8_t* payload, uint16_t len);
 void sendDevEvent(Stream& port, uint8_t& seq, DevEventType evt, uint8_t mode);
 void sendDevInfo(Stream& port, uint8_t& seq, uint8_t major, uint8_t minor, uint8_t patch, uint16_t width, uint16_t height);
+void sendEnvTelemetry(Stream& port,
+                      uint8_t& seq,
+                      uint8_t statusMask,
+                      uint16_t pm25,
+                      uint16_t pm10,
+                      uint16_t co2Ppm,
+                      int16_t tempX10,
+                      uint16_t humiX10);
 
 } // namespace ps_proto

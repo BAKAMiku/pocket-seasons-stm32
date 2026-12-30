@@ -26,7 +26,7 @@
 | :--- | :--- |
 | **操作系统 / Shell** | Windows 10/11，Windows PowerShell 5.1（不支持 `&&`，需用 `;`） |
 | **Python** | `C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe`（`Python 3.10.6`） |
-| **已安装 Python 伴侣依赖** | `pyserial`、`numpy`、`psutil (7.2.2)`、`cryptography`、`pycaw (20260927)`、`comtypes (1.5.1)`、`winsdk (1.0.0b10)`、`sounddevice`、`Pillow` |
+| **已安装 Python 伴侣依赖** | `pyserial`、`numpy`、`psutil (7.2.2)`、`cryptography`、`pycaw (20260927)`、`comtypes (1.5.1)`、`winsdk (1.0.0b10)`、`sounddevice`、`Pillow`、`PySide6-Essentials (6.12.1)`、`pyqtgraph (0.14.0)` |
 | **PlatformIO CLI** | **`PlatformIO Core 6.2.0`**<br>绝对路径：`C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe` |
 | **STM32 平台与工具** | `ststm32 @ 20.1.0` / `framework-arduinoststm32 @ 4.30100.0 (3.1.0)` / `toolchain-gccarmnoneeabi @ 1.120301.0 (12.3.1)` / `tool-stm32flash @ 0.7.0` / `tool-openocd @ 3.1200.7 (12.0)`（均已缓存本机） |
 | **ESP32-C3 平台与工具** | `espressif32 @ 9.0.0` / `framework-arduinoespressif32 @ 4.40000.0 (4.0.0)` / `toolchain-riscv32-esp @ 15.2.0+20251204` / `tool-esptool @ 2.50400.0 (5.4.0)`（均已缓存本机） |
@@ -73,16 +73,16 @@
 
 ---
 
-## 4. 当前固件、Git 与 PC 伴侣端实况（分支 `fix/gpt-review-opt` / 协议上报 `FW v2.9.3`）
+## 4. 当前固件、Git 与 PC 伴侣端实况（分支 `main` / 协议上报 `FW v2.9.4`）
 
-> **历史实机核验记录（2026-12-29，原 `v2.9.0` 镜像）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 对 `3V3` 上拉 `PC11 = 4.7 kΩ` / `PC12 = 4.7 kΩ`、空闲电平 `3.3 V`，`P4` 拔帽后 `RXD/PA9` 与 `TXD/PA10` 彻底隔离（`TBD-03` 通过）；紫色无 LDO **SCD40** 排针背面焊接并接入 `VOUT1 (3.3V/GND)` 与 `P5 (PC11/PC12)` 后上电正常，`0x62` 读数与屏幕刷新正常，塑料袋呼气高浓度测试峰值达 **`8000 ppm`**（阶段 1 / `TBD-02` 实机通过）。此前 2026-12-28 已烧录 8 页 UI 固件（含 P8 俄罗斯方块），主机端单元测试与 `PA1` 红外解码（`F=19, R=12, E=0, GLT=0`）全通过。  
-> **Git / GitHub 状态（2026-12-30）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；主分支 **`main`**（`f28a663`，含 1H/8H 趋势），当前修复分支 **`fix/gpt-review-opt`**（完成评审 P1-1/P1-2/P1-3/P2-1/P2-2/P2-3/P2-4/P2-5 主机修复与验证）。
+> **历史实机核验记录（2026-12-29~30）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 上拉 `4.7 kΩ` / 空闲 `3.3 V`，`P4` 拔帽隔离通过；紫色无 LDO **SCD40** 实测通过（呼气峰值 `8000 ppm`）；ESP32-C3 Wi-Fi 无线桥（`192.168.31.137:9527`）与 ST-Link V2 SWD 不断 Wi-Fi 一键烧录全通过；`2026-12-30` 已补齐 STM32 每 5 s 上报 `0x83 CMD_ENV_TELEMETRY`（`FW v2.9.4`）并上线 Windows 桌面伴侣 App（PySide6 + PyQtGraph + SQLite WAL），实机验证连续入库正常。
+> **Git / GitHub 状态（2026-12-30）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；主分支 **`main`**（含 `v2.9.4` 固件、`0x83` 环境遥测与 Windows 桌面伴侣 App）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
-- **当前源码版本**：协议 `DEV_INFO` 上报 `FW v2.9.3`（与历史 `v2.9.0` 区分；唯一定位仍以 Git 提交 + `.bin` 摘要为准）；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
-- **本机构建资源实测**（`minstm32_serial`，`2026-12-30` `fix/gpt-review-opt` 分支，含 `SERIAL_RX_BUFFER_SIZE=512`、1H/8H 趋势、会话状态机、坦克大战与俄罗斯方块）：
-  - **Flash（text + data）**：**`98,032 B`** / 262,144 B（`37.4%`）
-  - **静态 RAM（data + bss）**：**`16,620 B`** / 49,152 B（`33.8%`，剩余 **`32,532 B`** 供栈与堆；早期 `29,444 B` 为历史未优化快照）
+- **当前源码版本**：协议 `DEV_INFO` 上报 **`FW v2.9.4`**（新增在线 5 s 周期上报 `0x83 CMD_ENV_TELEMETRY`）；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
+- **本机构建资源实测**（`minstm32_f103rc`，`2026-12-30` ST-Link 实机烧录验证，含 `SERIAL_RX_BUFFER_SIZE=512`、1H/8H 趋势、会话状态机、`0x83` 上报、坦克大战与俄罗斯方块）：
+  - **Flash（text + data）**：**`98,272 B`** / 262,144 B（`37.5%`）
+  - **静态 RAM（data + bss）**：**`16,628 B`** / 49,152 B（`33.8%`，剩余 **`32,524 B`** 供栈与堆）
 - **核心源码模块**：
   - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：8 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、红外/诊断帧处理、SCD40 全页后台采集与 MCU 负载统计（仅在真实渲染/工作帧计入 `mcuBusyUs`）。
   - [src/tetris_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.h) / [src/tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.cpp)：平台无关俄罗斯方块核心引擎（`10×20` 棋盘、7-bag 随机、顺时针旋转 + 踢墙、幽灵落点、360 ms 锁定延迟、110 ms 消行闪白、计分/等级加速），配套 PC 单元测试 [test_host/test_tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_tetris_core.cpp)（4/4 通过）。
@@ -96,7 +96,7 @@
   - [src/ui_env.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.h) / [src/ui_env.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.cpp)：页面 6 — 室内空气监测（温湿度、CO₂、PM 预留位、触屏切换 1H/8H 趋势图与 P5 I²C 诊断浮层）。
   - [src/lcd_driver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/lcd_driver.h) / [src/lcd_driver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/lcd_driver.cpp)：ILI9341/ST7789/ILI9325 自动识别、5×7 ASCII 字体、`lcdBlitRect()` 高速推屏。
   - [src/touch_xpt2046.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/touch_xpt2046.h) / [src/touch_xpt2046.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/touch_xpt2046.cpp)：XPT2046 电阻触摸采样与坐标映射。
-  - [src/protocol_cdc.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.h) / [src/protocol_cdc.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.cpp)：二进制紧凑帧 + CRC16 + 独立残帧超时（500 ms）+ 平台无关会话状态机（支持 `0x01`, `0x05`~`0x0B`, `0x81`, `0x82`, `0x84`, `0x85`；`0x83` 预留给环境上报），配套 PC 回放测试 [test_host/test_session_protocol_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_session_protocol_replay.cpp)（5/5 通过）。
+  - [src/protocol_cdc.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.h) / [src/protocol_cdc.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.cpp)：二进制紧凑帧 + CRC16 + 独立残帧超时（500 ms）+ 平台无关会话状态机（支持 `0x01`, `0x05`~`0x0B`, `0x81`, `0x82`, `0x83`, `0x84`, `0x85`），配套 PC 回放测试 [test_host/test_session_protocol_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_session_protocol_replay.cpp)（6/6 通过）。
   - [src/ui_mcu_bar.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_mcu_bar.cpp)：底部共享 16 px MCU 资源条。
   - [src/ui_aquarium.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_aquarium.cpp)：页面 1 — 赛博鱼缸（19.3 KB 分带缓冲无闪烁图层，25 FPS 占 CPU ~35%，按键/触屏喂食，海龟-海星互动）。
   - [src/ui_sysmon.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_sysmon.cpp)：页面 2 — Windows PC CPU/内存 Top5/网络监控（支持全页后台每 5s 记录 CPU 历史）。
@@ -105,10 +105,12 @@
   - [src/ui_markets.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_markets.cpp)：页面 5 — 全球 6 标的金融行情看板（触屏切换 `1D/1Y`）。
 
 ### 4.2 Windows PC 伴侣端：`04_pc_companion/`
-- [pc_monitor.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/pc_monitor.py)：主力伴侣程序（1 Hz 推送系统指标与 Top5 进程、变化推送媒体与音量、定时推送天气与行情、响应 `0x81` 反向控音；内置 `DTR=False, RTS=False`）。
+- **[launch_companion.pyw](file:///e:/TMP/下载/学习/PCB/04_pc_companion/launch_companion.pyw) / `desktop_app/`（主力桌面 App）**：PySide6 + PyQtGraph + SQLite WAL 桌面伴侣（Win10 托盘常驻、开机自启、单实例锁、24 小时温度/湿度/CO₂ 同图三轴/归一化趋势图、悬停准星、离线缺口断线与 CSV 导出），已完整接管所有 PC 推送与反向控音任务（桌面快捷方式 `桌面四季伴侣.lnk`）。
+- [companion_engine.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/companion_engine.py) / [env_store.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/env_store.py) / [app_config.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/app_config.py)：后台通信与推送引擎、SQLite WAL 本地库（`%LOCALAPPDATA%\PocketSeasons\env_history.db`）与配置/自启管理。
+- [pc_monitor.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/pc_monitor.py)：命令行伴侣程序（纯终端调试备用；内置 `DTR=False, RTS=False`）。
 - [read_ir_diag.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/read_ir_diag.py)：命令行红外诊断与抓包工具（`CMD_GET_DIAG 0x0B` → `CMD_IR_DIAG 0x84` / `CMD_IR_PULSES 0x85`，支持 `--watch` 与 `--pulses`）。
 - [data_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/data_feeds.py)：天气与金融行情数据源。
-- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & [test_protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_protocol.py) / [test_handshake.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_handshake.py) / [test_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_feeds.py)：二进制帧协议编解码与单元测试（10/10 通过）。
+- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & `test_*.py`：二进制帧协议编解码（含 `0x83`）与全量单元测试（15/15 通过）。
 
 ### 4.3 ESP32-C3 无线串口桥工程：`03_firmware/esp32c3_wifi_bridge/`
 - **当前分支与提交**：`feat/wifi-bridge`（`e7aad78`），支持明文 TCP（当前日常家用）与 mTLS 双向认证（通过 `BRIDGE_ENABLE_MTLS` 一键切换，[gen_mtls_certs.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/gen_mtls_certs.py) 生成证书）。

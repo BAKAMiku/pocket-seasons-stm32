@@ -34,7 +34,7 @@
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
 constexpr uint8_t FW_MINOR = 9;
-constexpr uint8_t FW_PATCH = 3; // fix/gpt-review-opt (P1-1/P1-3/P2-1/P2-3)
+constexpr uint8_t FW_PATCH = 4; // + 0x83 CMD_ENV_TELEMETRY 5s periodic uplink
 
 constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
 constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
@@ -167,6 +167,25 @@ static void sendIrPulses(Stream& port) {
         wrU16LE(&buf[1 + i * 2], pulses[i]);
     }
     ps_proto::sendFrame(port, ps_proto::CMD_IR_PULSES, g_txSeq++, buf, (uint16_t)(1 + cnt * 2));
+}
+
+static void sendCurrentEnvTelemetry(Stream& port) {
+    const env_core::EnvSnapshot& snap = g_scd40.core().snapshot();
+    uint8_t status = 0;
+    if (snap.pm.state == env_core::ENV_OK) {
+        status |= ps_proto::ENV_STATUS_PM_VALID;
+    }
+    if (snap.co2.state == env_core::ENV_OK) {
+        status |= ps_proto::ENV_STATUS_CO2_VALID;
+    }
+    if (snap.trH.state == env_core::ENV_OK) {
+        status |= ps_proto::ENV_STATUS_TRH_VALID;
+    }
+    if (snap.demoMode) {
+        status |= ps_proto::ENV_STATUS_DEMO;
+    }
+    ps_proto::sendEnvTelemetry(
+        port, g_txSeq, status, snap.pm25Ug, snap.pm10Ug, snap.co2Ppm, snap.tempX10, snap.humiX10);
 }
 
 static void markRemotePagesDirty() {
@@ -671,6 +690,19 @@ void loop() {
         g_usbParser.reset();
         g_uartParser.reset();
         markRemotePagesDirty();
+    }
+
+    // 2.5 在线时每 5 秒上报 1 帧 0x83 CMD_ENV_TELEMETRY（离线不积压，重连后立即首报）
+    static bool     s_envTxInitialized = false;
+    static uint32_t s_lastEnvTxMs      = 0;
+    if (g_app.online && g_activePort != nullptr) {
+        if (!s_envTxInitialized || (uint32_t)(now - s_lastEnvTxMs) >= 5000UL) {
+            sendCurrentEnvTelemetry(*g_activePort);
+            s_lastEnvTxMs      = now;
+            s_envTxInitialized = true;
+        }
+    } else {
+        s_envTxInitialized = false;
     }
 
     // 3. 绿灯每 60 秒闪烁 10ms 代表程序运行（夜间降亮度）；红灯(DS0)平时常灭，收到红外时亮 25ms

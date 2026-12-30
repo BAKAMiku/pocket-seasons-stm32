@@ -1,0 +1,510 @@
+"""
+24 小时同图趋势图组件（PyQtGraph 多纵轴 + 归一化切换 + 十字准星悬停 + 离线缺口断线）。
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime
+import math
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from env_store import EnvSeries, is_finite
+
+COLOR_TEMP = "#F97316"  # 暖橙：温度
+COLOR_HUMI = "#38BDF8"  # 青蓝：湿度
+COLOR_CO2 = "#22C55E"   # 翠绿：CO2
+COLOR_BG = "#0F172A"
+COLOR_PANEL = "#1E293B"
+COLOR_BORDER = "#334155"
+COLOR_TEXT = "#E2E8F0"
+COLOR_MUTED = "#94A3B8"
+
+
+class LocalTimeAxisItem(pg.AxisItem):
+    """将 Unix 秒时间戳格式化为本地时间的坐标轴。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.enableAutoSIPrefix(False)
+
+    def tickStrings(self, values, scale, spacing):
+        out = []
+        show_date = spacing >= 3600 * 6
+        for v in values:
+            try:
+                dt = datetime.datetime.fromtimestamp(float(v))
+                out.append(dt.strftime("%m-%d %H:%M") if show_date else dt.strftime("%H:%M"))
+            except Exception:
+                out.append("")
+        return out
+
+
+def _normalize_values(vals: List[float]) -> Tuple[np.ndarray, float, float]:
+    arr = np.array(vals, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return arr, 0.0, 1.0
+    lo = float(np.min(finite))
+    hi = float(np.max(finite))
+    if hi - lo < 1e-6:
+        lo -= 1.0
+        hi += 1.0
+    norm = (arr - lo) / (hi - lo) * 100.0
+    return norm, lo, hi
+
+
+def _calc_range(vals: List[float], default_lo: float, default_hi: float, min_span: float, pad_ratio: float = 0.12) -> Tuple[float, float]:
+    arr = np.array(vals, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return default_lo, default_hi
+    lo = float(np.min(finite))
+    hi = float(np.max(finite))
+    if hi - lo < min_span:
+        mid = 0.5 * (lo + hi)
+        lo = mid - 0.5 * min_span
+        hi = mid + 0.5 * min_span
+    pad = (hi - lo) * pad_ratio
+    return lo - pad, hi + pad
+
+
+class EnvTrendChart(QWidget):
+    """同图展示温度、湿度、CO2 的多纵轴/归一化交互式趋势图。"""
+
+    range_changed = Signal(float)
+    export_requested = Signal()
+    normalized_changed = Signal(bool)
+
+    RANGES = [
+        ("1H", 1.0),
+        ("6H", 6.0),
+        ("24H", 24.0),
+        ("7D", 24.0 * 7),
+        ("30D", 24.0 * 30),
+    ]
+
+    def __init__(self, initial_hours: float = 24.0, initial_normalized: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._hours = initial_hours
+        self._normalized = initial_normalized
+        self._series = EnvSeries([], [], [], [])
+        self._range_buttons: dict[float, QPushButton] = {}
+
+        pg.setConfigOptions(antialias=True, background=COLOR_BG, foreground=COLOR_TEXT)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        # 顶部控制栏：区间切换 + 曲线开关 + 归一化切换 + 导出 CSV
+        ctrl_bar = QHBoxLayout()
+        ctrl_bar.setSpacing(6)
+
+        range_label = QLabel("时间区间：")
+        range_label.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
+        ctrl_bar.addWidget(range_label)
+
+        for label, hrs in self.RANGES:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(26)
+            btn.setMinimumWidth(42)
+            btn.setStyleSheet(self._range_btn_style())
+            btn.clicked.connect(lambda _checked=False, h=hrs: self._select_range(h))
+            ctrl_bar.addWidget(btn)
+            self._range_buttons[hrs] = btn
+
+        ctrl_bar.addSpacing(14)
+
+        self._chk_temp = self._make_legend_check("温度 (°C)", COLOR_TEMP)
+        self._chk_humi = self._make_legend_check("湿度 (%RH)", COLOR_HUMI)
+        self._chk_co2 = self._make_legend_check("CO₂ (ppm)", COLOR_CO2)
+        ctrl_bar.addWidget(self._chk_temp)
+        ctrl_bar.addWidget(self._chk_humi)
+        ctrl_bar.addWidget(self._chk_co2)
+
+        ctrl_bar.addStretch(1)
+
+        self._btn_norm = QPushButton("归一化 0-100%")
+        self._btn_norm.setCheckable(True)
+        self._btn_norm.setChecked(self._normalized)
+        self._btn_norm.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_norm.setFixedHeight(26)
+        self._btn_norm.setStyleSheet(self._action_btn_style())
+        self._btn_norm.toggled.connect(self._on_norm_toggled)
+        ctrl_bar.addWidget(self._btn_norm)
+
+        self._btn_export = QPushButton("导出 CSV")
+        self._btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_export.setFixedHeight(26)
+        self._btn_export.setStyleSheet(self._action_btn_style())
+        self._btn_export.clicked.connect(self.export_requested.emit)
+        ctrl_bar.addWidget(self._btn_export)
+
+        root.addLayout(ctrl_bar)
+
+        # 图表容器
+        chart_frame = QFrame()
+        chart_frame.setStyleSheet(
+            f"QFrame {{ background: {COLOR_BG}; border: 1px solid {COLOR_BORDER}; border-radius: 10px; }}"
+        )
+        chart_layout = QVBoxLayout(chart_frame)
+        chart_layout.setContentsMargins(6, 6, 6, 6)
+        chart_layout.setSpacing(4)
+
+        self._hover_label = QLabel("移动鼠标至曲线上方查看精确数值（离线时段自动断线，不补零）")
+        self._hover_label.setStyleSheet(
+            f"color: {COLOR_MUTED}; font-size: 12px; padding: 2px 6px; border: none;"
+        )
+        chart_layout.addWidget(self._hover_label)
+
+        self._glw = pg.GraphicsLayoutWidget()
+        self._glw.setBackground(COLOR_BG)
+        self._glw.ci.layout.setContentsMargins(4, 4, 4, 4)
+
+        axis_bottom = LocalTimeAxisItem(orientation="bottom")
+        self._plot: pg.PlotItem = self._glw.addPlot(row=0, col=0, axisItems={"bottom": axis_bottom})
+        self._plot.setMenuEnabled(False)
+        self._plot.showGrid(x=True, y=True, alpha=0.16)
+        self._plot.getViewBox().setMouseEnabled(x=True, y=False)
+
+        # 左轴：温度 (°C) 或 归一化 (%)
+        self._axis_temp = self._plot.getAxis("left")
+        self._axis_temp.setPen(pg.mkPen(COLOR_TEMP, width=1.2))
+        self._axis_temp.setTextPen(pg.mkPen(COLOR_TEMP))
+        self._axis_temp.setLabel("温度", units="°C", color=COLOR_TEMP)
+
+        # 右轴 1：湿度 (%RH)
+        self._plot.showAxis("right")
+        self._axis_humi = self._plot.getAxis("right")
+        self._axis_humi.setPen(pg.mkPen(COLOR_HUMI, width=1.2))
+        self._axis_humi.setTextPen(pg.mkPen(COLOR_HUMI))
+        self._axis_humi.setLabel("湿度", units="%RH", color=COLOR_HUMI)
+
+        self._vb_humi = pg.ViewBox()
+        self._vb_humi.setMouseEnabled(x=True, y=False)
+        self._plot.scene().addItem(self._vb_humi)
+        self._axis_humi.linkToView(self._vb_humi)
+        self._vb_humi.setXLink(self._plot)
+
+        # 右轴 2（外右侧）：CO2 (ppm)
+        self._axis_co2 = pg.AxisItem("right")
+        self._axis_co2.setPen(pg.mkPen(COLOR_CO2, width=1.2))
+        self._axis_co2.setTextPen(pg.mkPen(COLOR_CO2))
+        self._axis_co2.setLabel("CO₂", units="ppm", color=COLOR_CO2)
+        self._plot.layout.addItem(self._axis_co2, 2, 3)
+
+        self._vb_co2 = pg.ViewBox()
+        self._vb_co2.setMouseEnabled(x=True, y=False)
+        self._plot.scene().addItem(self._vb_co2)
+        self._axis_co2.linkToView(self._vb_co2)
+        self._vb_co2.setXLink(self._plot)
+
+        # 三条折线（connect="finite" 保证 NaN 自动断线不补零）
+        self._curve_temp = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_TEMP, width=2.2),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._curve_humi = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_HUMI, width=2.0),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._curve_co2 = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_CO2, width=2.2),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._plot.addItem(self._curve_temp)
+        self._vb_humi.addItem(self._curve_humi)
+        self._vb_co2.addItem(self._curve_co2)
+
+        # 归一化模式下复用的额外曲线（放在主 ViewBox 上）
+        self._curve_humi_norm = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_HUMI, width=2.0),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._curve_co2_norm = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_CO2, width=2.2),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._plot.addItem(self._curve_humi_norm)
+        self._plot.addItem(self._curve_co2_norm)
+
+        # 垂直十字准星线
+        self._vline = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen("#94A3B8", width=1, style=Qt.PenStyle.DashLine),
+        )
+        self._vline.hide()
+        self._plot.addItem(self._vline, ignoreBounds=True)
+
+        self._plot.vb.sigResized.connect(self._sync_views)
+        self._mouse_proxy = pg.SignalProxy(
+            self._plot.scene().sigMouseMoved,
+            rateLimit=45,
+            slot=self._on_mouse_moved,
+        )
+
+        chart_layout.addWidget(self._glw, 1)
+
+        # 底部统计摘要
+        self._stats_label = QLabel("当前区间尚无采样数据，等待设备 0x83 上报...")
+        self._stats_label.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; padding: 0 6px; border: none;")
+        chart_layout.addWidget(self._stats_label)
+
+        root.addWidget(chart_frame, 1)
+
+        self._sync_range_buttons()
+        self._apply_axis_mode()
+
+    @staticmethod
+    def _range_btn_style() -> str:
+        return (
+            f"QPushButton {{ background: {COLOR_PANEL}; color: {COLOR_MUTED}; "
+            f"border: 1px solid {COLOR_BORDER}; border-radius: 6px; font-size: 12px; padding: 0 8px; }}"
+            f"QPushButton:hover {{ color: {COLOR_TEXT}; border-color: #64748B; }}"
+            f"QPushButton:checked {{ background: #2563EB; color: #FFFFFF; border-color: #3B82F6; font-weight: 600; }}"
+        )
+
+    @staticmethod
+    def _action_btn_style() -> str:
+        return (
+            f"QPushButton {{ background: {COLOR_PANEL}; color: {COLOR_TEXT}; "
+            f"border: 1px solid {COLOR_BORDER}; border-radius: 6px; font-size: 12px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ border-color: #64748B; background: #263449; }}"
+            f"QPushButton:checked {{ background: #0F766E; color: #FFFFFF; border-color: #14B8A6; }}"
+        )
+
+    def _make_legend_check(self, text: str, color: str) -> QCheckBox:
+        chk = QCheckBox(text)
+        chk.setChecked(True)
+        chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        chk.setStyleSheet(
+            f"QCheckBox {{ color: {color}; font-size: 12px; font-weight: 600; spacing: 5px; }}"
+        )
+        chk.toggled.connect(self._update_curve_visibility)
+        return chk
+
+    def _sync_range_buttons(self) -> None:
+        matched = False
+        for hrs, btn in self._range_buttons.items():
+            is_cur = abs(hrs - self._hours) < 1e-3
+            btn.setChecked(is_cur)
+            if is_cur:
+                matched = True
+        if not matched and 24.0 in self._range_buttons:
+            self._hours = 24.0
+            self._range_buttons[24.0].setChecked(True)
+
+    def _select_range(self, hours: float) -> None:
+        self._hours = hours
+        self._sync_range_buttons()
+        self.range_changed.emit(hours)
+
+    @property
+    def current_hours(self) -> float:
+        return self._hours
+
+    def _on_norm_toggled(self, checked: bool) -> None:
+        self._normalized = bool(checked)
+        self._apply_axis_mode()
+        self._redraw_series()
+        self.normalized_changed.emit(self._normalized)
+
+    def _apply_axis_mode(self) -> None:
+        if self._normalized:
+            self._axis_temp.setPen(pg.mkPen(COLOR_MUTED, width=1.2))
+            self._axis_temp.setTextPen(pg.mkPen(COLOR_TEXT))
+            self._axis_temp.setLabel("归一化刻度", units="%", color=COLOR_TEXT)
+            self._axis_humi.setVisible(False)
+            self._axis_co2.setVisible(False)
+            self._vb_humi.setVisible(False)
+            self._vb_co2.setVisible(False)
+            self._curve_humi.setVisible(False)
+            self._curve_co2.setVisible(False)
+            self._curve_humi_norm.setVisible(self._chk_humi.isChecked())
+            self._curve_co2_norm.setVisible(self._chk_co2.isChecked())
+            self._plot.setYRange(-4, 104, padding=0)
+        else:
+            self._axis_temp.setPen(pg.mkPen(COLOR_TEMP, width=1.2))
+            self._axis_temp.setTextPen(pg.mkPen(COLOR_TEMP))
+            self._axis_temp.setLabel("温度", units="°C", color=COLOR_TEMP)
+            self._axis_humi.setVisible(True)
+            self._axis_co2.setVisible(True)
+            self._vb_humi.setVisible(True)
+            self._vb_co2.setVisible(True)
+            self._curve_humi_norm.setVisible(False)
+            self._curve_co2_norm.setVisible(False)
+            self._curve_humi.setVisible(self._chk_humi.isChecked())
+            self._curve_co2.setVisible(self._chk_co2.isChecked())
+        self._update_curve_visibility()
+        self._sync_views()
+
+    def _update_curve_visibility(self) -> None:
+        show_t = self._chk_temp.isChecked()
+        show_h = self._chk_humi.isChecked()
+        show_c = self._chk_co2.isChecked()
+        self._curve_temp.setVisible(show_t)
+        if self._normalized:
+            self._curve_humi_norm.setVisible(show_h)
+            self._curve_co2_norm.setVisible(show_c)
+        else:
+            self._curve_humi.setVisible(show_h)
+            self._curve_co2.setVisible(show_c)
+
+    def _sync_views(self) -> None:
+        rect = self._plot.vb.sceneBoundingRect()
+        self._vb_humi.setGeometry(rect)
+        self._vb_co2.setGeometry(rect)
+        self._vb_humi.linkedViewChanged(self._plot.vb, self._vb_humi.XAxis)
+        self._vb_co2.linkedViewChanged(self._plot.vb, self._vb_co2.XAxis)
+
+    def set_series(self, series: EnvSeries, window_end_ts: Optional[float] = None) -> None:
+        self._series = series
+        self._window_end_ts = window_end_ts
+        self._redraw_series()
+
+    def _redraw_series(self) -> None:
+        s = self._series
+        if not s.timestamps:
+            empty = np.array([], dtype=float)
+            for c in (
+                self._curve_temp,
+                self._curve_humi,
+                self._curve_co2,
+                self._curve_humi_norm,
+                self._curve_co2_norm,
+            ):
+                c.setData(empty, empty)
+            self._stats_label.setText("当前区间尚无采样数据，等待设备 0x83 上报...")
+            return
+
+        x = np.array(s.timestamps, dtype=float)
+        if self._normalized:
+            t_y, t_lo, t_hi = _normalize_values(s.temp_c)
+            h_y, h_lo, h_hi = _normalize_values(s.humi_rh)
+            c_y, c_lo, c_hi = _normalize_values(s.co2_ppm)
+            self._curve_temp.setData(x, t_y)
+            self._curve_humi_norm.setData(x, h_y)
+            self._curve_co2_norm.setData(x, c_y)
+            self._plot.setYRange(-4, 104, padding=0)
+        else:
+            t_arr = np.array(s.temp_c, dtype=float)
+            h_arr = np.array(s.humi_rh, dtype=float)
+            c_arr = np.array(s.co2_ppm, dtype=float)
+            self._curve_temp.setData(x, t_arr)
+            self._curve_humi.setData(x, h_arr)
+            self._curve_co2.setData(x, c_arr)
+
+            t_lo, t_hi = _calc_range(s.temp_c, 15.0, 32.0, min_span=4.0)
+            h_lo, h_hi = _calc_range(s.humi_rh, 20.0, 80.0, min_span=10.0)
+            h_lo = max(0.0, h_lo)
+            h_hi = min(100.0, h_hi)
+            c_lo, c_hi = _calc_range(s.co2_ppm, 400.0, 1200.0, min_span=200.0)
+            c_lo = max(350.0, c_lo)
+
+            self._plot.setYRange(t_lo, t_hi, padding=0)
+            self._vb_humi.setYRange(h_lo, h_hi, padding=0)
+            self._vb_co2.setYRange(c_lo, c_hi, padding=0)
+
+        end_ts = getattr(self, "_window_end_ts", None)
+        if end_ts is None:
+            end_ts = float(x[-1])
+        start_ts = end_ts - self._hours * 3600.0
+        # 若已有数据不足整窗口，仍保持窗口右缘对齐当前时间，左侧留空便于直观看到 24h 时间轴
+        self._plot.setXRange(start_ts, end_ts + max(10.0, self._hours * 36.0), padding=0)
+        self._sync_views()
+        self._update_stats_footer()
+
+    def _update_stats_footer(self) -> None:
+        s = self._series
+        parts = [f"样本点数：{s.raw_count}"]
+        if s.bucket_sec > 0:
+            parts.append(f"聚合步长：{s.bucket_sec // 60} 分钟")
+
+        def _fmt_stat(vals: List[float], label: str, unit: str, fmt: str) -> Optional[str]:
+            clean = [v for v in vals if is_finite(v)]
+            if not clean:
+                return None
+            return f"{label} {fmt.format(min(clean))}~{fmt.format(max(clean))}{unit} (均 {fmt.format(sum(clean)/len(clean))})"
+
+        for stat in (
+            _fmt_stat(s.temp_c, "温度", "°C", "{:.1f}"),
+            _fmt_stat(s.humi_rh, "湿度", "%", "{:.1f}"),
+            _fmt_stat(s.co2_ppm, "CO₂", "ppm", "{:.0f}"),
+        ):
+            if stat:
+                parts.append(stat)
+        self._stats_label.setText("   |   ".join(parts))
+
+    def _on_mouse_moved(self, evt) -> None:
+        if not self._series.timestamps:
+            return
+        pos = evt[0]
+        if not self._plot.sceneBoundingRect().contains(pos):
+            self._vline.hide()
+            return
+
+        mouse_pt = self._plot.vb.mapSceneToView(pos)
+        x_val = float(mouse_pt.x())
+        ts_list = self._series.timestamps
+        idx = bisect.bisect_left(ts_list, x_val)
+        if idx <= 0:
+            nearest = 0
+        elif idx >= len(ts_list):
+            nearest = len(ts_list) - 1
+        else:
+            nearest = idx - 1 if abs(ts_list[idx - 1] - x_val) <= abs(ts_list[idx] - x_val) else idx
+
+        # 若光标远离任何样本点（处于离线缺口区），标记为离线
+        snap_ts = ts_list[nearest]
+        max_snap_gap = max(60.0, self._hours * 3600.0 * 0.02)
+        if abs(snap_ts - x_val) > max_snap_gap:
+            self._vline.setPos(x_val)
+            self._vline.show()
+            try:
+                t_str = datetime.datetime.fromtimestamp(x_val).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                t_str = "--"
+            self._hover_label.setText(f"时间 {t_str}   |   离线缺口（无采样数据）")
+            return
+
+        self._vline.setPos(snap_ts)
+        self._vline.show()
+
+        dt_str = datetime.datetime.fromtimestamp(snap_ts).strftime("%Y-%m-%d %H:%M:%S")
+        t_v = self._series.temp_c[nearest]
+        h_v = self._series.humi_rh[nearest]
+        c_v = self._series.co2_ppm[nearest]
+
+        t_txt = f"{t_v:.1f} °C" if is_finite(t_v) else "--"
+        h_txt = f"{h_v:.1f} %RH" if is_finite(h_v) else "--"
+        c_txt = f"{int(round(c_v))} ppm" if is_finite(c_v) else "--"
+
+        self._hover_label.setText(
+            f"<b>{dt_str}</b>"
+            f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_TEMP};'>温度：{t_txt}</span>"
+            f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_HUMI};'>湿度：{h_txt}</span>"
+            f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_CO2};'>CO₂：{c_txt}</span>"
+        )

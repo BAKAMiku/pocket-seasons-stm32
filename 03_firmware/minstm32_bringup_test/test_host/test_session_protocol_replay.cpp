@@ -235,15 +235,68 @@ static void testDiagIsolationAndOfflinePortPartialExpiry() {
     EXPECT_TRUE(okAfterExpire);
 }
 
+// P1-3-06: CMD_ENV_TELEMETRY (0x83) 12B golden vector & invalid-channel zeroing
+static void testEnvTelemetryGoldenVectorAndInvalidMasking() {
+    MemStream ms;
+    uint8_t seq = 0x2A;
+    sendEnvTelemetry(ms,
+                     seq,
+                     ENV_STATUS_PM_VALID | ENV_STATUS_CO2_VALID | ENV_STATUS_TRH_VALID,
+                     12,
+                     22,
+                     650,
+                     -35,
+                     456);
+    EXPECT_EQ(seq, 0x2B);
+    const uint8_t expected[21] = {
+        0xAA, 0x55, 0x01, 0x83, 0x2A, 0x0C, 0x00,
+        0x01, 0x07, 0x0C, 0x00, 0x16, 0x00, 0x8A, 0x02, 0xDD, 0xFF, 0xC8, 0x01,
+        0x26, 0x61
+    };
+    EXPECT_EQ(ms.tx.size(), sizeof(expected));
+    if (ms.tx.size() == sizeof(expected)) {
+        EXPECT_EQ(memcmp(ms.tx.data(), expected, sizeof(expected)), 0);
+    }
+
+    // Invalid channels must be zeroed in payload even when non-zero values are passed
+    MemStream ms2;
+    uint8_t seq2 = 1;
+    sendEnvTelemetry(ms2, seq2, ENV_STATUS_CO2_VALID, 99, 88, 720, 250, 500);
+    FrameParser parser;
+    Frame f{};
+    bool parsed = false;
+    for (uint8_t b : ms2.tx) {
+        if (parser.feed(b, f)) {
+            parsed = true;
+        }
+    }
+    EXPECT_TRUE(parsed);
+    EXPECT_EQ(f.cmd, CMD_ENV_TELEMETRY);
+    EXPECT_EQ(f.len, 12);
+    EXPECT_EQ(f.payload[0], ENV_TELEMETRY_VER);
+    EXPECT_EQ(f.payload[1], ENV_STATUS_CO2_VALID);
+    // pm25/pm10 == 0, co2 == 720 (0x02D0), temp/humi == 0
+    EXPECT_EQ(f.payload[2], 0);
+    EXPECT_EQ(f.payload[3], 0);
+    EXPECT_EQ(f.payload[4], 0);
+    EXPECT_EQ(f.payload[5], 0);
+    EXPECT_EQ((uint16_t)(f.payload[6] | (f.payload[7] << 8)), 720);
+    EXPECT_EQ(f.payload[8], 0);
+    EXPECT_EQ(f.payload[9], 0);
+    EXPECT_EQ(f.payload[10], 0);
+    EXPECT_EQ(f.payload[11], 0);
+}
+
 int main() {
     testSingleDevInfoOnColdHeartbeat();
     testSessionTimeoutReleasesPort();
     testInvalidLengthSysStatsIgnoredOffline();
     testTruncatedFrameExpiresAndReconnectHeartbeatSucceeds();
     testDiagIsolationAndOfflinePortPartialExpiry();
+    testEnvTelemetryGoldenVectorAndInvalidMasking();
 
     if (g_failures == 0) {
-        printf("[PASS] All 5 session_protocol replay test suites passed!\n");
+        printf("[PASS] All 6 session_protocol replay test suites passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failures);
