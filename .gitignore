@@ -37,3 +37,6 @@ desktop.ini
 .env
 *.key
 *.pem
+04_pc_companion/certs/
+03_firmware/esp32c3_wifi_bridge/include/bridge_config.h
+03_firmware/esp32c3_wifi_bridge/include/bridge_certs.h

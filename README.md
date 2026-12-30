@@ -17,7 +17,9 @@
 2. **源码与实物优先原则**：涉及引脚归属（特别是 P4 跳帽与 P5 EEPROM 共线）和板卡版本，以 **V3.5 实物万用表实测** 与 **实机 `0x82` 版本回报**为准，不可仅凭 V3.3 原理图或旧文档推断。
 3. **忽略历史归档目录**：`_archive_esp32_pcb/` 仅存放已废弃的 ESP32-S3 定制 PCB、SPI 屏与 EC11 旧资料，不参与当前开发。
 4. **开发游戏 / 遥控器交互前的必确认规范**：**凡是开发支持红外遥控器操作的游戏或交互页面，动工前必须先向用户确认遥控器的握持朝向（竖直拿取还是横置，如左旋 90° 横握）及方向/动作键位映射，严禁自行假设。**
-5. **固件修改后自动烧录闭环铁律**：**每次修改固件代码并编译通过后，必须直接自动执行：停掉运行中的 `pc_monitor.py` → 烧录进设备（`minstm32_serial` / `COM3`）→ 重启 `pc_monitor.py`，无需逐次询问确认。**
+5. **固件修改后自动烧录闭环铁律**：**每次修改固件代码并编译通过后，必须直接自动执行烧录闭环，无需逐次询问确认：**
+   - **当前常驻模式（Wi-Fi + ST-Link）**：直接执行 `pio run -e minstm32_f103rc -t upload`（经 20-Pin SWD 烧录，全程无需停掉无线 `pc_monitor.py` 或拔插 `P4` 跳帽，复位后无线伴侣会自动触发 `DEV_INFO` 全页补推）；
+   - **纯串口维护模式（`P4` 插回 CH340 跳帽时）**：停掉 `pc_monitor.py` → `pio run -e minstm32_serial -t upload --upload-port COM3` → 重启 `pc_monitor.py`。
 
 ---
 
@@ -83,7 +85,7 @@ e:\TMP\下载\学习\PCB\
 | :---: | :--- | :---: | :--- |
 | **基线** | 现有固件 + PC 有线伴侣 | ✅ 已实机验证 | 实机 `0x82` 确认 `FW v2.9.0` (`320×240`)，8 页 UI + GitHub 仓库已同步；ZT102A 已测供电 `5V=5.2V`、`3V3=3.25V` 与 `P4` 拔帽隔离通过；裸板电流待 USB 功率计/外接供电补测 |
 | **阶段 1** | **CO₂ + 温湿度（SCD40）** | ✅ 已实机验证 | 已完成 `env_core`、P5 软 I²C、SCD40 驱动、`PAGE_ENV=5` 与 7/7 PC 回放测试；ZT102A 核验通过且紫色无 LDO SCD40 已焊针接线、上电实测正常 |
-| **阶段 2** | **Wi-Fi 无线串口桥（ESP32-C3）** | ⬜ 待开始 | 经 USART1 + 局域网 TCP/TLS 替代数据线；无线控音、断网保本地采样、603 B 突发无丢帧 |
+| **阶段 2** | **Wi-Fi 无线串口桥（ESP32-C3）** | ✅ 已实机验证（明文 TCP；mTLS 随时可切） | 已完成 ESP32-C3 SuperMini（`21=TX/20=RX`，`WIFI_POWER_8_5dBm`，`dio` 模式，TCP Keepalive + 15s 空闲清理）与 `pc_monitor.py --tcp` / `transport.py` / `gen_mtls_certs.py`（13/13 单测）；实机已跑通 `192.168.31.137:9527` 无线握手、多页实时推送、无线反向控音与 **ST-Link 不断 Wi-Fi 一键烧录无缝恢复** |
 | **阶段 3** | **PM2.5/PM10（PMS5003）** | ⬜ 待开始 | 接 USART2 只收（PA3）+ SET 控休眠（PA4）；分隔风道，风扇停启与 30 s 预热提示正常 |
 | **阶段 4** | **内置电池电源路径 + 3D 打印外壳** | 🟡 草稿 v1.1（外壳预留就绪） | 已完成 `v1.1` 3D 外壳草稿（按外部评审修正 SCD40 净空、PM 进排风隔板，并提前预留机顶 SD 导向槽+盲盖与右上空心麦位；录音/SD 内部硬件待定）；待实物卡尺复核、电池定容与三轮试装 |
 
@@ -95,12 +97,15 @@ e:\TMP\下载\学习\PCB\
 # 1. 编译固件（默认方案 A：CH340 单线一键串口烧录环境）
 Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run
 
-# 2. 串口一键烧录（烧录前先停止 pc_monitor.py 释放 COM 口）
+# 2. ST-Link V2 一键烧录（推荐日常：Wi-Fi 常驻不断线，无需停无线 pc_monitor.py）
+Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_f103rc -t upload
+
+# 2b. 串口一键烧录（仅在拔掉 ESP32 并插回 P4 跳帽时使用；烧录前先停止 pc_monitor.py）
 Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_serial -t upload --upload-port COM3
 
-# 3. 运行 PC 伴侣协议单元测试
+# 3. 运行 PC 伴侣协议与无线桥回环单元测试（13/13）
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -m unittest discover -s 'e:\TMP\下载\学习\PCB\04_pc_companion' -v
 
-# 4. 启动 Windows 伴侣端
-& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' -v
+# 4. 启动 Windows 伴侣端（无线 Wi-Fi 桥模式）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' --tcp 192.168.31.137:9527 -v
 ```

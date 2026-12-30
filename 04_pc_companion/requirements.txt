@@ -2,6 +2,9 @@
 pyserial>=3.5
 psutil>=5.9
 
+# 阶段 2 无线桥 mTLS 证书生成（gen_mtls_certs.py）
+cryptography>=41.0
+
 # 可选增强（解锁完整 Windows 系统主音量 + SMTC 媒体详情）
 pycaw>=20240210
 comtypes>=1.4.0
