@@ -25,6 +25,8 @@ constexpr uint16_t LCD_H = 240;
 uint16_t lcdInit();
 uint16_t lcdGetId();
 void lcdSetBacklight(bool on);
+void lcdSetBacklightPercent(uint8_t pct);
+uint8_t lcdGetBacklightPercent();
 bool lcdIsBacklightOn();
 
 // 基础绘图与内置 5x7 ASCII 字体渲染
