@@ -23,6 +23,7 @@ import psutil
 import serial
 
 from app_config import AppConfig
+from backfill_client import BackfillSummary, BackfillSyncClient
 from data_feeds import MarketFeed, WeatherFeed
 from env_store import EnvStore
 from pc_monitor import (
@@ -40,6 +41,7 @@ from protocol import (
     DevEventType,
     DevInfo,
     EnvTelemetry,
+    McuStatus,
     build_markets,
     build_markets_1y,
     build_media_detail,
@@ -48,7 +50,9 @@ from protocol import (
     build_weather,
     parse_dev_event,
     parse_dev_info,
+    parse_env_backlog,
     parse_env_telemetry,
+    parse_mcu_status,
 )
 from transport import TlsConfig, TransportError
 
@@ -84,6 +88,8 @@ class CompanionEngine:
         on_connection: Optional[Callable[[ConnectionSnapshot], None]] = None,
         on_env: Optional[Callable[[EnvTelemetry, int], None]] = None,
         on_pc_status: Optional[Callable[[PcStatusSnapshot], None]] = None,
+        on_mcu_status: Optional[Callable[[McuStatus], None]] = None,
+        on_backfill: Optional[Callable[[BackfillSummary], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._cfg_lock = threading.Lock()
@@ -92,6 +98,8 @@ class CompanionEngine:
         self._on_connection = on_connection
         self._on_env = on_env
         self._on_pc_status = on_pc_status
+        self._on_mcu_status = on_mcu_status
+        self._on_backfill = on_backfill
         self._on_log = on_log
 
         self._stop_evt = threading.Event()
@@ -243,6 +251,11 @@ class CompanionEngine:
                     cached_cpu_mhz = 0
                     cached_top5: list[tuple[str, int]] = []
                     next_sys_push = 0.0
+                    backfill = BackfillSyncClient(self._store)
+                    # 仅对支持离线补传的 FW (>= 2.9.6) 发起补传；旧固件自动跳过，不产生多余重试
+                    fw_tuple = (dev_info.fw_major, dev_info.fw_minor, dev_info.fw_patch)
+                    if fw_tuple >= (2, 9, 6):
+                        backfill.start_sync(handshake_ts + 0.25)
 
                     while not self._stop_evt.is_set() and not self._reconnect_evt.is_set():
                         t_loop = time.monotonic()
@@ -274,6 +287,8 @@ class CompanionEngine:
                                             last_weather_push = 0.0
                                             last_market_push = 0.0
                                             last_market_1y_push = 0.0
+                                            if (info.fw_major, info.fw_minor, info.fw_patch) >= (2, 9, 6):
+                                                backfill.start_sync(now_rs + 0.25)
                                 elif frame.cmd == Cmd.DEV_EVENT:
                                     evt = parse_dev_event(frame.payload)
                                     if evt:
@@ -295,6 +310,39 @@ class CompanionEngine:
                                                 self._on_env(env, ts_now)
                                             except Exception:
                                                 pass
+                                elif frame.cmd == Cmd.MCU_STATUS:
+                                    mst = parse_mcu_status(frame.payload)
+                                    if mst is not None and self._on_mcu_status is not None:
+                                        try:
+                                            self._on_mcu_status(mst)
+                                        except Exception:
+                                            pass
+                                elif frame.cmd == Cmd.ENV_BACKLOG:
+                                    bresp = parse_env_backlog(frame.payload)
+                                    if bresp is not None:
+                                        summary = backfill.on_response(bresp, now_mono=time.monotonic())
+                                        if summary is not None:
+                                            self._emit_log(
+                                                f"[SYNC] ok={summary.ok} +{summary.inserted} dup={summary.duplicates} "
+                                                f"skip={summary.skipped} ovw={summary.overwritten_batches} {summary.error}"
+                                            )
+                                            if self._on_backfill is not None:
+                                                try:
+                                                    self._on_backfill(summary)
+                                                except Exception:
+                                                    pass
+
+                        # 1.5 非阻塞驱动停等离线补传发送（0x0C CMD_ENV_SYNC）
+                        bf_frame, seq, bf_done = backfill.poll_tx(seq, now_mono=t_loop)
+                        if bf_frame is not None:
+                            link.write(bf_frame)
+                        if bf_done is not None:
+                            self._emit_log(f"[SYNC] 结束: ok={bf_done.ok} +{bf_done.inserted} {bf_done.error}")
+                            if self._on_backfill is not None:
+                                try:
+                                    self._on_backfill(bf_done)
+                                except Exception:
+                                    pass
 
                         # 2. 按周期推送页面 2 系统指标 + Top5 进程
                         interval = max(0.2, float(cfg.interval_sec))

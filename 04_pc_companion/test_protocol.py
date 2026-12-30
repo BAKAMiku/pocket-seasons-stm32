@@ -24,6 +24,7 @@ from protocol import (
     parse_dev_event,
     parse_dev_info,
     parse_env_telemetry,
+    parse_mcu_status,
     parse_rtc_diag,
 )
 
@@ -164,6 +165,21 @@ class TestSSOTProtocol(unittest.TestCase):
         self.assertTrue(diag.ready and diag.synced and diag.dt_valid)
         self.assertEqual((diag.dr1, diag.dr2), (0xA55A, 0x5AA5))
         self.assertEqual((diag.year, diag.month, diag.day, diag.hour, diag.minute, diag.second), (2026, 12, 30, 13, 18, 20))
+
+    def test_mcu_status_parse(self) -> None:
+        import struct
+
+        payload = struct.pack("<BBBBBBHHIH", 1, 18, 63, 39, 5, 0x81, 12, 3, 3661, 0)
+        raw = encode_frame(Cmd.MCU_STATUS, 9, payload)
+        parser = FrameParser()
+        f = parser.feed(raw)[0]
+        st = parse_mcu_status(f.payload)
+        assert st is not None
+        self.assertEqual((st.cpu_pct, st.ram_pct, st.flash_pct), (18, 63, 39))
+        self.assertEqual(st.page_name, "P6 室内空气")
+        self.assertEqual(st.rtc_source_name, "LSE")
+        self.assertTrue(st.rtc_synced)
+        self.assertEqual((st.hot_count, st.cold_count, st.uptime_s), (12, 3, 3661))
 
 
 if __name__ == "__main__":

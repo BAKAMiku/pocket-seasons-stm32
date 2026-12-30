@@ -24,13 +24,16 @@ enum Cmd : uint8_t {
     CMD_WEATHER      = 0x08, // PC -> 设备（日期/星期/实时天气/温湿度/风速/城市）
     CMD_MARKETS      = 0x09, // PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
     CMD_MARKETS_1Y   = 0x0A, // PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
-    CMD_GET_DIAG     = 0x0B, // PC -> 设备（按需查询当前设备/红外诊断快照）
+    CMD_GET_DIAG      = 0x0B, // PC -> 设备（按需查询当前设备/红外/RTC 诊断快照）
+    CMD_ENV_SYNC      = 0x0C, // PC -> 设备（8B 停等离线环境补传控制：BEGIN/PULL/ACK/ABORT）
     CMD_DEV_EVENT     = 0x81, // 设备 -> PC
     CMD_DEV_INFO      = 0x82, // 设备 -> PC
     CMD_ENV_TELEMETRY = 0x83, // 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
     CMD_IR_DIAG       = 0x84, // 设备 -> PC（红外接收状态与原始脉冲诊断）
     CMD_IR_PULSES     = 0x85, // 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
     CMD_RTC_DIAG      = 0x86, // 设备 -> PC（板载 LSE/LSI RTC 寄存器与走时诊断快照，24B）
+    CMD_ENV_BACKLOG   = 0x87, // 设备 -> PC（停等补传响应帧：12B 头 + N*18B 记录，N <= 11）
+    CMD_MCU_STATUS    = 0x88, // 设备 -> PC（16B STM32 单片机运行状态：CPU/RAM/Flash/页面/RTC/缓存/运行时长）
 };
 
 // 设备上报事件类型（SSOT §7.2）
@@ -155,5 +158,15 @@ void sendEnvTelemetry(Stream& port,
                       uint16_t co2Ppm,
                       int16_t tempX10,
                       uint16_t humiX10);
+void sendMcuStatus(Stream& port,
+                   uint8_t& seq,
+                   uint8_t cpuPct,
+                   uint8_t ramPct,
+                   uint8_t flashPct,
+                   uint8_t page,
+                   uint8_t rtcFlags,
+                   uint16_t hotCount,
+                   uint16_t coldCount,
+                   uint32_t uptimeSec);
 
 } // namespace ps_proto

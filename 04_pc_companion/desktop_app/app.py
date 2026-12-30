@@ -68,7 +68,8 @@ def create_tray_icon(state: str = "disconnected") -> QIcon:
 class EngineSignals(QObject):
     connection_changed = Signal(object)
     env_received = Signal(object, int)
-    pc_status_updated = Signal(object)
+    mcu_status_updated = Signal(object)
+    backfill_completed = Signal(object)
 
 
 class PocketSeasonsApp:
@@ -97,13 +98,15 @@ class PocketSeasonsApp:
             store=self._store,
             on_connection=self._signals.connection_changed.emit,
             on_env=self._signals.env_received.emit,
-            on_pc_status=self._signals.pc_status_updated.emit,
+            on_mcu_status=self._signals.mcu_status_updated.emit,
+            on_backfill=self._signals.backfill_completed.emit,
         )
 
         # 绑定信号
         self._signals.connection_changed.connect(self._on_connection_changed)
         self._signals.env_received.connect(self._on_env_received)
-        self._signals.pc_status_updated.connect(self._window.on_pc_status_updated)
+        self._signals.mcu_status_updated.connect(self._window.on_mcu_status_updated)
+        self._signals.backfill_completed.connect(self._window.on_backfill_completed)
 
         self._window.config_updated.connect(self._on_config_updated)
         self._window.reconnect_requested.connect(self._engine.request_reconnect)

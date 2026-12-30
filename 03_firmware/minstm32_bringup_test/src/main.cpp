@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "env_backlog.h"
 #include "ir_receiver.h"
 #include "lcd_driver.h"
 #include "protocol_cdc.h"
@@ -35,7 +36,7 @@
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
 constexpr uint8_t FW_MINOR = 9;
-constexpr uint8_t FW_PATCH = 5; // + LSE RTC offline clock & CMD_RTC_DIAG (0x86)
+constexpr uint8_t FW_PATCH = 6; // + dual-tier SRAM env backlog & 0x0C/0x87 stop-and-wait sync
 
 constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
 constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
@@ -84,6 +85,7 @@ struct AppState {
 
 static AppState g_app;
 static Scd40Driver g_scd40;
+static env_backlog::EnvBacklogManager g_envBacklog;
 static ir_nec::RepeatThrottle g_irVolThrottle;
 static bool     g_irRedLedActive  = false;
 static uint32_t g_irRedLedStartMs = 0;
@@ -262,6 +264,7 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
     g_app.lastCommMs = g_session.lastCommMs();
 
     if (dec.becameOnline) {
+        g_envBacklog.invalidateSession();
         markRemotePagesDirty();
     }
     if (dec.sendDevInfo) {
@@ -414,6 +417,22 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
                 lcdSetBacklight(f.payload[0] > 0);
             }
             break;
+
+        case ps_proto::CMD_ENV_SYNC: {
+            env_backlog::SyncRequest req = {};
+            if (env_backlog::decodeSyncRequest(f.payload, f.len, req)) {
+                env_backlog::SyncResponse resp = {};
+                if (g_envBacklog.handleSyncRequest(req, resp)) {
+                    uint8_t txBuf[env_backlog::BACKLOG_HDR_SIZE +
+                                  env_backlog::MAX_BATCH_RECORDS * env_backlog::RECORD_WIRE_SIZE];
+                    uint16_t txLen = env_backlog::encodeSyncResponse(resp, txBuf, sizeof(txBuf));
+                    if (txLen > 0) {
+                        ps_proto::sendFrame(srcPort, ps_proto::CMD_ENV_BACKLOG, g_txSeq++, txBuf, txLen);
+                    }
+                }
+            }
+            break;
+        }
 
         default:
             break;
@@ -729,8 +748,44 @@ void loop() {
     pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, now);
 
     // 1.5 本地环境传感器全页独立后台采集（不依赖 PC 与当前页面）
+    //     仅在出现真实新采样时间戳 (sampleMs 变化) 时写入双层离线补传环，绝不因错误/UI刷新重复入环
+    static uint32_t s_lastBacklogSampleMs = 0;
+    static bool     s_hasBacklogSampleMs  = false;
+    static uint32_t s_lastBacklogTickMs   = 0;
     if (g_scd40.poll(now)) {
         g_app.envDirty = true;
+    }
+    {
+        const env_core::EnvSnapshot& es = g_scd40.core().snapshot();
+        uint32_t latestSampleMs = es.co2.sampleMs;
+        if (es.trH.sampleMs != 0 && (!s_hasBacklogSampleMs || es.trH.sampleMs != s_lastBacklogSampleMs)) {
+            latestSampleMs = es.trH.sampleMs;
+        }
+        bool hasAnyOk = (es.co2.state == env_core::ENV_OK) ||
+                        (es.trH.state == env_core::ENV_OK) ||
+                        (es.pm.state == env_core::ENV_OK);
+        if (hasAnyOk && latestSampleMs != 0 &&
+            (!s_hasBacklogSampleMs || latestSampleMs != s_lastBacklogSampleMs)) {
+            s_lastBacklogSampleMs = latestSampleMs;
+            s_hasBacklogSampleMs  = true;
+            uint8_t st = 0;
+            if (es.pm.state == env_core::ENV_OK)  st |= ps_proto::ENV_STATUS_PM_VALID;
+            if (es.co2.state == env_core::ENV_OK) st |= ps_proto::ENV_STATUS_CO2_VALID;
+            if (es.trH.state == env_core::ENV_OK) st |= ps_proto::ENV_STATUS_TRH_VALID;
+            if (es.demoMode)                      st |= ps_proto::ENV_STATUS_DEMO;
+            g_envBacklog.ingestMeasurement(
+                rtcClockGetCounter(),
+                rtcClockIsSynced(),
+                st,
+                es.pm25Ug,
+                es.pm10Ug,
+                es.co2Ppm,
+                es.tempX10,
+                es.humiX10);
+        } else if ((uint32_t)(now - s_lastBacklogTickMs) >= 1000UL) {
+            s_lastBacklogTickMs = now;
+            g_envBacklog.tickClock(rtcClockGetCounter(), rtcClockIsSynced());
+        }
     }
 
     // 1.6 板载红外遥控非阻塞消费（TIM5_CH2 中断捕获，脱离 PC 独立可用）
@@ -744,17 +799,31 @@ void loop() {
     if (g_session.checkTimeout(now)) {
         g_app.online = false;
         g_activePort = nullptr;
+        g_envBacklog.invalidateSession();
         g_usbParser.reset();
         g_uartParser.reset();
         markRemotePagesDirty();
     }
 
-    // 2.5 在线时每 5 秒上报 1 帧 0x83 CMD_ENV_TELEMETRY（离线不积压，重连后立即首报）
+    // 2.5 在线时每 5 秒上报 1 帧 0x83 CMD_ENV_TELEMETRY 与 0x88 CMD_MCU_STATUS（离线不积压，重连后立即首报）
     static bool     s_envTxInitialized = false;
     static uint32_t s_lastEnvTxMs      = 0;
     if (g_app.online && g_activePort != nullptr) {
         if (!s_envTxInitialized || (uint32_t)(now - s_lastEnvTxMs) >= 5000UL) {
             sendCurrentEnvTelemetry(*g_activePort);
+            uint8_t rtcFlags = static_cast<uint8_t>(rtcClockSource()) |
+                               (rtcClockIsSynced() ? 0x80u : 0x00u);
+            ps_proto::sendMcuStatus(
+                *g_activePort,
+                g_txSeq,
+                mcuStats.cpuPct,
+                mcuStats.ramPct,
+                mcuStats.flashPct,
+                static_cast<uint8_t>(g_app.page),
+                rtcFlags,
+                g_envBacklog.hotCount(),
+                g_envBacklog.coldCount(),
+                now / 1000UL);
             s_lastEnvTxMs      = now;
             s_envTxInitialized = true;
         }

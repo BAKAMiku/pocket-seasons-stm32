@@ -43,6 +43,7 @@ void rtcClockInit();
 // 当前 RTC 时钟源与时间有效性状态
 RtcSource rtcClockSource();
 bool      rtcClockIsSynced();
+uint32_t  rtcClockGetCounter();
 
 // 读取当前本地日期与时间
 bool rtcClockGet(RtcDateTime& outDt);
