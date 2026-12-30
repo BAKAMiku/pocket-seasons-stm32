@@ -42,7 +42,7 @@ enum TrendChannel : uint8_t {
 };
 
 static TrendChannel s_trendCh     = TREND_TRH;
-static bool         s_trend24h    = false;
+static bool         s_trend8h     = false; // false=1H (60x1m), true=8H (96x5m)
 static bool         s_diagMode    = false;
 static bool         s_forceRedraw = true;
 static uint8_t      s_lastState   = 0xFF;
@@ -127,21 +127,20 @@ static uint32_t calcSnapshotSig(const env_core::EnvCore& core, uint32_t ageSec) 
     mix(s.diag.i2cNackCount);
     mix(s.diag.crcErrCount);
     mix(s.diag.recoverCount);
-    mix(s.trendHead);
-    mix(s.trendCount);
-    mix(s.trend24hHead);
-    mix(s.trend24hCount);
-    mix(core.getTrend24hCount());
+    mix(s.trend1hHead);
+    mix(s.trend1hCount);
+    mix(core.getTrend1hCount());
+    mix(s.trend8hHead);
+    mix(s.trend8hCount);
+    mix(core.getTrend8hCount());
     mix(ageSec);
     mix((uint8_t)s_trendCh);
-    mix(s_trend24h ? 1u : 0u);
+    mix(s_trend8h ? 1u : 0u);
     mix(s_diagMode ? 1u : 0u);
     return h;
 }
 
 static void drawTrendCard(const env_core::EnvCore& core) {
-    const env_core::EnvSnapshot& s = core.snapshot();
-
     lcdFillRect(9, 160, 302, 59, COL_CARD);
 
     // Plot area: x=16..303 (w=288), y=175..214 (h=40)
@@ -155,28 +154,18 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         lcdFillRect(GX + dx, GY + GH / 2, 4, 1, COL_GRID);
     }
 
-    const uint8_t cnt    = s_trend24h ? core.getTrend24hCount() : s.trendCount;
-    const uint8_t maxPts = s_trend24h ? env_core::TREND_24H_LEN : env_core::TREND_LEN;
+    const uint8_t cnt     = s_trend8h ? core.getTrend8hCount() : core.getTrend1hCount();
+    const uint8_t maxPts  = s_trend8h ? env_core::TREND_8H_LEN : env_core::TREND_1H_LEN;
+    const char*   spanLbl = s_trend8h ? "8H" : "1H";
 
-    auto readPoint = [&](uint8_t idx, uint16_t& co2, int16_t& temp, uint16_t& humi, uint8_t& mask) -> bool {
-        if (s_trend24h) {
-            env_core::Trend24hSlot slot{};
-            if (!core.getTrend24hAt(idx, slot)) return false;
-            co2  = slot.co2Ppm;
-            temp = slot.tempX10;
-            humi = slot.humiX10;
-            mask = slot.validMask;
-            return true;
-        }
-        return core.getTrendAt(idx, co2, temp, humi, mask);
+    auto readPoint = [&](uint8_t idx, env_core::TrendSlot& slot) -> bool {
+        return s_trend8h ? core.getTrend8hAt(idx, slot) : core.getTrend1hAt(idx, slot);
     };
 
     // --- 1. PM2.5 / PM10 预留统计图 ---
     if (s_trendCh == TREND_PM) {
         lcdDrawText(16, 163, "PM2.5/PM10", COLOR_WHITE, COL_CARD, 1, 10);
-        if (s_trend24h) {
-            lcdDrawText(82, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
-        }
+        lcdDrawText(82, 163, spanLbl, COLOR_CYAN, COL_CARD, 1, 2);
         const char* pmRng = "2.5:--  10:--";
         uint16_t pmLen = (uint16_t)strlen(pmRng);
         lcdDrawText((uint16_t)(304 - pmLen * 6), 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
@@ -189,30 +178,26 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         lcdDrawText(16, 163, "T", COL_AMBER, COL_CARD, 1, 1);
         lcdDrawText(22, 163, "/", COL_MUTED, COL_CARD, 1, 1);
         lcdDrawText(28, 163, "RH", COL_SKY, COL_CARD, 1, 2);
-        if (s_trend24h) {
-            lcdDrawText(46, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
-        }
+        lcdDrawText(46, 163, spanLbl, COLOR_CYAN, COL_CARD, 1, 2);
 
         int32_t minT = 0, maxT = 0;
         int32_t minH = 0, maxH = 0;
         bool hasAny = false;
 
         for (uint8_t i = 0; i < cnt; i++) {
-            uint16_t co2 = 0, humi = 0;
-            int16_t temp = 0;
-            uint8_t mask = 0;
-            if (!readPoint(i, co2, temp, humi, mask)) continue;
-            if ((mask & env_core::TREND_VALID_TRH) == 0) continue;
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot)) continue;
+            if ((slot.validMask & env_core::TREND_VALID_TRH) == 0) continue;
 
             if (!hasAny) {
-                minT = maxT = temp;
-                minH = maxH = humi;
+                minT = maxT = slot.tempX10;
+                minH = maxH = slot.humiX10;
                 hasAny = true;
             } else {
-                if (temp < minT) minT = temp;
-                if (temp > maxT) maxT = temp;
-                if (humi < minH) minH = humi;
-                if (humi > maxH) maxH = humi;
+                if (slot.tempX10 < minT) minT = slot.tempX10;
+                if (slot.tempX10 > maxT) maxT = slot.tempX10;
+                if (slot.humiX10 < minH) minH = slot.humiX10;
+                if (slot.humiX10 > maxH) maxH = slot.humiX10;
             }
         }
 
@@ -236,11 +221,10 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         uint16_t hLen = (uint16_t)strlen(hRng);
         uint16_t hX = (hLen * 6 < 230) ? (uint16_t)(304 - hLen * 6) : 74;
         uint16_t tW = (uint16_t)(tLen * 6);
-        uint16_t tX = (hX > tW + 8) ? (uint16_t)(hX - tW - 8) : 68;
+        uint16_t tX = (hX > tW + 8) ? (uint16_t)(hX - tW - 8) : 64;
         lcdDrawText(tX, 163, tRng, COL_SOFT, COL_CARD, 1, tLen);
         lcdDrawText(hX, 163, hRng, COL_SOFT, COL_CARD, 1, hLen);
 
-        // 各自独立归一化纵轴，保持平滑线居中
         if (maxT - minT < 10) {
             int32_t mid = (minT + maxT) / 2;
             minT = mid - 5;
@@ -258,15 +242,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         bool prevValid = false;
         int16_t prevX = 0, prevY = 0;
         for (uint8_t i = 0; i < cnt; i++) {
-            uint16_t co2 = 0, humi = 0;
-            int16_t temp = 0;
-            uint8_t mask = 0;
-            if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_TRH) == 0)) {
                 prevValid = false;
                 continue;
             }
             int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
-            int32_t norm = (((int32_t)humi - minH) * (GH - 8)) / spanH;
+            int32_t norm = (((int32_t)slot.humiX10 - minH) * (GH - 8)) / spanH;
             if (norm < 0) norm = 0;
             if (norm > GH - 8) norm = GH - 8;
             int16_t py = (int16_t)(GY + GH - 5 - norm);
@@ -278,15 +260,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         // 再画温度折线 (琥珀橙)
         prevValid = false;
         for (uint8_t i = 0; i < cnt; i++) {
-            uint16_t co2 = 0, humi = 0;
-            int16_t temp = 0;
-            uint8_t mask = 0;
-            if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_TRH) == 0)) {
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_TRH) == 0)) {
                 prevValid = false;
                 continue;
             }
             int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
-            int32_t norm = (((int32_t)temp - minT) * (GH - 8)) / spanT;
+            int32_t norm = (((int32_t)slot.tempX10 - minT) * (GH - 8)) / spanT;
             if (norm < 0) norm = 0;
             if (norm > GH - 8) norm = GH - 8;
             int16_t py = (int16_t)(GY + GH - 5 - norm);
@@ -299,22 +279,18 @@ static void drawTrendCard(const env_core::EnvCore& core) {
 
     // --- 3. CO2 统计图 ---
     lcdDrawText(16, 163, "CO2", COLOR_WHITE, COL_CARD, 1, 3);
-    if (s_trend24h) {
-        lcdDrawText(40, 163, "24H", COLOR_CYAN, COL_CARD, 1, 3);
-    }
+    lcdDrawText(40, 163, spanLbl, COLOR_CYAN, COL_CARD, 1, 2);
 
     int32_t minV = 0;
     int32_t maxV = 0;
     bool hasAny = false;
 
     for (uint8_t i = 0; i < cnt; i++) {
-        uint16_t co2 = 0, humi = 0;
-        int16_t temp = 0;
-        uint8_t mask = 0;
-        if (!readPoint(i, co2, temp, humi, mask)) continue;
-        if ((mask & env_core::TREND_VALID_CO2) == 0) continue;
+        env_core::TrendSlot slot{};
+        if (!readPoint(i, slot)) continue;
+        if ((slot.validMask & env_core::TREND_VALID_CO2) == 0) continue;
 
-        int32_t v = (int32_t)co2;
+        int32_t v = (int32_t)slot.co2Ppm;
         if (!hasAny) {
             minV = maxV = v;
             hasAny = true;
@@ -350,15 +326,13 @@ static void drawTrendCard(const env_core::EnvCore& core) {
     int16_t prevX = 0, prevY = 0;
 
     for (uint8_t i = 0; i < cnt; i++) {
-        uint16_t co2 = 0, humi = 0;
-        int16_t temp = 0;
-        uint8_t mask = 0;
-        if (!readPoint(i, co2, temp, humi, mask) || ((mask & env_core::TREND_VALID_CO2) == 0)) {
+        env_core::TrendSlot slot{};
+        if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_CO2) == 0)) {
             prevValid = false;
             continue;
         }
 
-        int32_t v = (int32_t)co2;
+        int32_t v = (int32_t)slot.co2Ppm;
         int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
         int32_t norm = ((v - minV) * (GH - 8)) / span;
         if (norm < 0) norm = 0;
@@ -401,16 +375,18 @@ static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
     lcdDrawText(16, 197, line, (s.co2.errCount > 0) ? COL_CORAL : COL_MUTED, COL_CARD, 1, 46);
 
     if (s.co2.everValid) {
-        snprintf(line, sizeof(line), "AGE:%lus  PTS:%u/%u  SRC:%s",
+        snprintf(line, sizeof(line), "AGE:%lus 1H:%u/%u 8H:%u/%u",
                  (unsigned long)ageSec,
-                 (unsigned)s.trendCount,
-                 (unsigned)env_core::TREND_LEN,
-                 s.demoMode ? "DEMO" : "SCD40");
+                 (unsigned)s.trend1hCount,
+                 (unsigned)env_core::TREND_1H_LEN,
+                 (unsigned)s.trend8hCount,
+                 (unsigned)env_core::TREND_8H_LEN);
     } else {
-        snprintf(line, sizeof(line), "AGE:--  PTS:%u/%u  SRC:%s",
-                 (unsigned)s.trendCount,
-                 (unsigned)env_core::TREND_LEN,
-                 s.demoMode ? "DEMO" : "NONE");
+        snprintf(line, sizeof(line), "AGE:-- 1H:%u/%u 8H:%u/%u",
+                 (unsigned)s.trend1hCount,
+                 (unsigned)env_core::TREND_1H_LEN,
+                 (unsigned)s.trend8hCount,
+                 (unsigned)env_core::TREND_8H_LEN);
     }
     lcdDrawText(16, 208, line, COL_MUTED, COL_CARD, 1, 46);
 }
@@ -419,7 +395,7 @@ static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
 
 void envUiInit() {
     s_trendCh     = TREND_TRH;
-    s_trend24h    = false;
+    s_trend8h     = false;
     s_diagMode    = false;
     s_forceRedraw = true;
     s_lastState   = 0xFF;
@@ -441,12 +417,12 @@ void envUiToggleDiagMode() {
 }
 
 bool envUiHandleTouch(uint16_t x, uint16_t y) {
-    // 点击底部折线图区域：切换 实时 / 24H 统计图
+    // 点击底部折线图区域：切换 1H / 8H 统计图
     if (y >= 158 && y <= 221 && x >= 4 && x <= 315) {
         if (s_diagMode) {
             s_diagMode = false;
         } else {
-            s_trend24h = !s_trend24h;
+            s_trend8h = !s_trend8h;
         }
         s_forceRedraw = true;
         return true;

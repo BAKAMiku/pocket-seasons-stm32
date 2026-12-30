@@ -205,15 +205,16 @@ bool Scd40Driver::poll(uint32_t nowMs) {
 #endif
 
     const env_core::EnvSnapshot& s = core_.snapshot();
+    uint8_t trendTag = (uint8_t)(s.trend1hHead ^ (uint8_t)(s.trend8hHead << 4) ^ core_.getTrend1hCount());
     bool changed = (lastUiState_ != (uint8_t)s.co2.state) ||
                    (lastUiSampleMs_ != s.co2.sampleMs) ||
                    (lastUiErrCount_ != s.co2.errCount) ||
-                   (lastUiTrendCount_ != s.trendCount);
+                   (lastUiTrendCount_ != trendTag);
     if (changed) {
         lastUiState_      = (uint8_t)s.co2.state;
         lastUiSampleMs_   = s.co2.sampleMs;
         lastUiErrCount_   = s.co2.errCount;
-        lastUiTrendCount_ = s.trendCount;
+        lastUiTrendCount_ = trendTag;
     }
     return changed;
 }
