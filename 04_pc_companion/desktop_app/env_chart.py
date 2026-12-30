@@ -16,9 +16,12 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
+    QGraphicsItem,
+    QGraphicsView,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -104,6 +107,8 @@ class EnvTrendChart(QWidget):
         self._normalized = initial_normalized
         self._series = EnvSeries([], [], [], [])
         self._range_buttons: dict[float, QPushButton] = {}
+        self._last_hover_key: Optional[Tuple] = None
+        self._is_hovering: bool = False
 
         pg.setConfigOptions(antialias=True, background=COLOR_BG, foreground=COLOR_TEXT)
 
@@ -169,6 +174,9 @@ class EnvTrendChart(QWidget):
         chart_layout.setSpacing(4)
 
         self._hover_label = QLabel("移动鼠标至曲线上方查看精确数值（离线时段自动断线，不补零）")
+        self._hover_label.setTextFormat(Qt.TextFormat.RichText)
+        self._hover_label.setFixedHeight(22)
+        self._hover_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._hover_label.setStyleSheet(
             f"color: {COLOR_MUTED}; font-size: 12px; padding: 2px 6px; border: none;"
         )
@@ -177,12 +185,16 @@ class EnvTrendChart(QWidget):
         self._glw = pg.GraphicsLayoutWidget()
         self._glw.setBackground(COLOR_BG)
         self._glw.ci.layout.setContentsMargins(4, 4, 4, 4)
+        self._glw.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
+        self._glw.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
 
         axis_bottom = LocalTimeAxisItem(orientation="bottom")
         self._plot: pg.PlotItem = self._glw.addPlot(row=0, col=0, axisItems={"bottom": axis_bottom})
         self._plot.setMenuEnabled(False)
+        self._plot.hideButtons()
         self._plot.showGrid(x=True, y=True, alpha=0.16)
-        self._plot.getViewBox().setMouseEnabled(x=True, y=False)
+        self._plot.getViewBox().setMouseEnabled(x=False, y=False)
+        self._plot.getViewBox().setMenuEnabled(False)
 
         # 左轴：温度 (°C) 或 归一化 (%)
         self._axis_temp = self._plot.getAxis("left")
@@ -198,7 +210,10 @@ class EnvTrendChart(QWidget):
         self._axis_humi.setLabel("湿度", units="%RH", color=COLOR_HUMI)
 
         self._vb_humi = pg.ViewBox()
-        self._vb_humi.setMouseEnabled(x=True, y=False)
+        self._vb_humi.setMouseEnabled(x=False, y=False)
+        self._vb_humi.setMenuEnabled(False)
+        self._vb_humi.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._vb_humi.setAcceptHoverEvents(False)
         self._plot.scene().addItem(self._vb_humi)
         self._axis_humi.linkToView(self._vb_humi)
         self._vb_humi.setXLink(self._plot)
@@ -211,24 +226,32 @@ class EnvTrendChart(QWidget):
         self._plot.layout.addItem(self._axis_co2, 2, 3)
 
         self._vb_co2 = pg.ViewBox()
-        self._vb_co2.setMouseEnabled(x=True, y=False)
+        self._vb_co2.setMouseEnabled(x=False, y=False)
+        self._vb_co2.setMenuEnabled(False)
+        self._vb_co2.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._vb_co2.setAcceptHoverEvents(False)
         self._plot.scene().addItem(self._vb_co2)
         self._axis_co2.linkToView(self._vb_co2)
         self._vb_co2.setXLink(self._plot)
 
-        # 三条折线（connect="finite" 保证 NaN 自动断线不补零）
+        # 精简非交互坐标轴的悬停事件，减少高频鼠标移动时的场景命中遍历
+        for ax in (axis_bottom, self._axis_temp, self._axis_humi, self._axis_co2):
+            ax.setAcceptHoverEvents(False)
+            ax.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+        # 三条折线（connect="finite" 保证 NaN 自动断线不补零；开启裁剪、峰值降采样与设备坐标缓存防悬停全量重绘）
         self._curve_temp = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_TEMP, width=2.2),
+            pen=pg.mkPen(COLOR_TEMP, width=1.6, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_humi = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_HUMI, width=2.0),
+            pen=pg.mkPen(COLOR_HUMI, width=1.5, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_co2 = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_CO2, width=2.2),
+            pen=pg.mkPen(COLOR_CO2, width=1.6, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
@@ -238,31 +261,48 @@ class EnvTrendChart(QWidget):
 
         # 归一化模式下复用的额外曲线（放在主 ViewBox 上）
         self._curve_humi_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_HUMI, width=2.0),
+            pen=pg.mkPen(COLOR_HUMI, width=1.5, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_co2_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_CO2, width=2.2),
+            pen=pg.mkPen(COLOR_CO2, width=1.6, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._plot.addItem(self._curve_humi_norm)
         self._plot.addItem(self._curve_co2_norm)
 
+        for curve_item in (
+            self._curve_temp,
+            self._curve_humi,
+            self._curve_co2,
+            self._curve_humi_norm,
+            self._curve_co2_norm,
+        ):
+            curve_item.setClipToView(True)
+            curve_item.setDownsampling(auto=True, method="peak")
+            curve_item.setAcceptHoverEvents(False)
+            curve_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            curve_item.curve.setAcceptHoverEvents(False)
+            curve_item.curve.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            curve_item.curve.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+
         # 垂直十字准星线
         self._vline = pg.InfiniteLine(
             angle=90,
             movable=False,
-            pen=pg.mkPen("#94A3B8", width=1, style=Qt.PenStyle.DashLine),
+            pen=pg.mkPen("#94A3B8", width=1, style=Qt.PenStyle.DashLine, cosmetic=True),
         )
+        self._vline.setAcceptHoverEvents(False)
+        self._vline.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self._vline.hide()
         self._plot.addItem(self._vline, ignoreBounds=True)
 
         self._plot.vb.sigResized.connect(self._sync_views)
         self._mouse_proxy = pg.SignalProxy(
             self._plot.scene().sigMouseMoved,
-            rateLimit=45,
+            rateLimit=30,
             slot=self._on_mouse_moved,
         )
 
@@ -326,6 +366,10 @@ class EnvTrendChart(QWidget):
     def current_hours(self) -> float:
         return self._hours
 
+    @property
+    def is_hovering(self) -> bool:
+        return self._is_hovering
+
     def _on_norm_toggled(self, checked: bool) -> None:
         self._normalized = bool(checked)
         self._apply_axis_mode()
@@ -386,6 +430,7 @@ class EnvTrendChart(QWidget):
         self._redraw_series()
 
     def _redraw_series(self) -> None:
+        self._last_hover_key = None
         s = self._series
         if not s.timestamps:
             empty = np.array([], dtype=float)
@@ -460,12 +505,19 @@ class EnvTrendChart(QWidget):
 
     def _on_mouse_moved(self, evt) -> None:
         if not self._series.timestamps:
+            self._is_hovering = False
+            if self._vline.isVisible():
+                self._vline.hide()
             return
         pos = evt[0]
-        if not self._plot.sceneBoundingRect().contains(pos):
-            self._vline.hide()
+        if not self._plot.vb.sceneBoundingRect().contains(pos):
+            self._is_hovering = False
+            self._last_hover_key = None
+            if self._vline.isVisible():
+                self._vline.hide()
             return
 
+        self._is_hovering = True
         mouse_pt = self._plot.vb.mapSceneToView(pos)
         x_val = float(mouse_pt.x())
         ts_list = self._series.timestamps
@@ -481,8 +533,14 @@ class EnvTrendChart(QWidget):
         snap_ts = ts_list[nearest]
         max_snap_gap = max(60.0, self._hours * 3600.0 * 0.02)
         if abs(snap_ts - x_val) > max_snap_gap:
+            gap_sec = int(round(x_val))
+            hover_key = ("gap", gap_sec)
+            if hover_key == self._last_hover_key:
+                return
+            self._last_hover_key = hover_key
             self._vline.setPos(x_val)
-            self._vline.show()
+            if not self._vline.isVisible():
+                self._vline.show()
             try:
                 t_str = datetime.datetime.fromtimestamp(x_val).strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
@@ -490,8 +548,14 @@ class EnvTrendChart(QWidget):
             self._hover_label.setText(f"时间 {t_str}   |   离线缺口（无采样数据）")
             return
 
+        hover_key = ("pt", nearest, snap_ts)
+        if hover_key == self._last_hover_key:
+            return
+        self._last_hover_key = hover_key
+
         self._vline.setPos(snap_ts)
-        self._vline.show()
+        if not self._vline.isVisible():
+            self._vline.show()
 
         dt_str = datetime.datetime.fromtimestamp(snap_ts).strftime("%Y-%m-%d %H:%M:%S")
         t_v = self._series.temp_c[nearest]

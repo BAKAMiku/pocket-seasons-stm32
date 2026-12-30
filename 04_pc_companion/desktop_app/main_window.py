@@ -131,6 +131,8 @@ class MainWindow(QMainWindow):
         self._store = store
         self._force_quit = False
         self._last_env_ts: Optional[int] = None
+        self._chart_dirty = False
+        self._last_chart_refresh_mono = 0.0
 
         self.setWindowTitle("桌面四季 · Pocket Seasons Companion")
         self.resize(1040, 680)
@@ -248,9 +250,9 @@ class MainWindow(QMainWindow):
         footer.addWidget(self._lbl_footer, 1)
         root.addLayout(footer)
 
-        # 定时刷新图表（每 5s，仅在主窗口可见时重绘，后台零渲染开销）
+        # 定时刷新图表（每 1s 检查脏状态并合并至 >=5s 刷一次；鼠标悬停看图期间暂缓重绘防顿挫，最多延迟 15s）
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(5000)
+        self._refresh_timer.setInterval(1000)
         self._refresh_timer.timeout.connect(self._refresh_if_visible)
         self._refresh_timer.start()
 
@@ -328,7 +330,8 @@ class MainWindow(QMainWindow):
             self._card_humi.set_value("--", f"无效 ({t_str})")
 
         if self.isVisible():
-            self.refresh_chart()
+            # 仅置脏标记由定时器节流合并刷新，避免与 5s 定时器双重查库重绘打断鼠标悬停
+            self._chart_dirty = True
 
     def on_mcu_status_updated(self, st: McuStatus) -> None:
         self._lbl_mcu_res.setText(
@@ -369,10 +372,22 @@ class MainWindow(QMainWindow):
             )
 
     def _refresh_if_visible(self) -> None:
-        if self.isVisible():
+        if not self.isVisible():
+            return
+        elapsed = time.monotonic() - self._last_chart_refresh_mono
+        if self._chart.is_hovering:
+            # 悬停看图期间暂缓周期性整库重绘，避免指针顿挫；超过 15s 才兜底刷新一次
+            if self._chart_dirty and elapsed >= 15.0:
+                self.refresh_chart()
+            return
+        if self._chart_dirty and elapsed >= 5.0:
+            self.refresh_chart()
+        elif elapsed >= 15.0:
             self.refresh_chart()
 
     def refresh_chart(self) -> None:
+        self._chart_dirty = False
+        self._last_chart_refresh_mono = time.monotonic()
         now_ts = int(time.time())
         series = self._store.query_recent(self._chart.current_hours, now_ts=now_ts)
         self._chart.set_series(series, window_end_ts=float(now_ts))
