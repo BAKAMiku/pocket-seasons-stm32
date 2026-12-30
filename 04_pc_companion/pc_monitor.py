@@ -39,6 +39,13 @@ from protocol import (
     parse_dev_event,
     parse_dev_info,
 )
+from transport import (
+    ByteTransport,
+    TcpTlsTransport,
+    TlsConfig,
+    TransportError,
+    parse_host_port,
+)
 
 KNOWN_VIDS = (0x0483, 0x303A, 0x1A86)
 VK_VOLUME_DOWN = 0xAE
@@ -230,8 +237,18 @@ def is_valid_dev_info(info: Optional[DevInfo]) -> bool:
     )
 
 
+def _read_link_nonblocking(link) -> bytes:
+    """统一读取 ByteTransport 或 pyserial Serial 的当前可读字节。"""
+    if hasattr(link, "read_available"):
+        return link.read_available()
+    avail = getattr(link, "in_waiting", 0)
+    if avail > 0:
+        return bytes(link.read(avail))
+    return b""
+
+
 def perform_handshake(
-    ser: serial.Serial,
+    ser,
     seq: int,
     timeout_s: float = HANDSHAKE_TIMEOUT_S,
     retry_interval_s: float = HANDSHAKE_RETRY_S,
@@ -250,9 +267,8 @@ def perform_handshake(
             seq = (seq + 1) & 0xFF
             next_probe = now + retry_interval_s
 
-        avail = getattr(ser, "in_waiting", 0)
-        if avail > 0:
-            raw = ser.read(avail)
+        raw = _read_link_nonblocking(ser)
+        if raw:
             for frame in parser.feed(raw):
                 if frame.cmd == Cmd.DEV_INFO:
                     info = parse_dev_info(frame.payload)
@@ -263,6 +279,41 @@ def perform_handshake(
         if clock() >= deadline:
             return None, seq, parser
         sleep_fn(0.01)
+
+
+def connect_tcp_transport(
+    tcp_spec: str,
+    tls: Optional[TlsConfig],
+    seq: int,
+    timeout_s: float = HANDSHAKE_TIMEOUT_S,
+    retry_interval_s: float = HANDSHAKE_RETRY_S,
+    connect_timeout: float = 3.0,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+) -> tuple[Optional[str], Optional[ByteTransport], Optional[DevInfo], int, Optional[FrameParser]]:
+    """通过局域网 TCP / mTLS 连接无线桥并完成 0x01 -> 0x82 握手；失败绝不回退抢占串口。"""
+    host, port = parse_host_port(tcp_spec)
+    scheme = "tls" if (tls and tls.enabled) else "tcp"
+    label = f"{scheme}://{host}:{port}"
+    print(f"[PROBE] 正在连接无线桥 {label} ...", flush=True)
+    link = TcpTlsTransport(host=host, port=port, tls=tls, connect_timeout=connect_timeout)
+    try:
+        info, seq, parser = perform_handshake(
+            link,
+            seq,
+            timeout_s=timeout_s,
+            retry_interval_s=retry_interval_s,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+    except Exception:
+        link.close()
+        raise
+    if info is None:
+        link.close()
+        print(f"[ERR]   无线桥 {label} 握手超时或 DEV_INFO 校验失败（不回退串口）。", flush=True)
+        return None, None, None, seq, None
+    return label, link, info, seq, parser
 
 
 def open_and_handshake(
@@ -419,15 +470,38 @@ def run_monitor(args: argparse.Namespace) -> int:
     prev_t = time.monotonic()
     seq = 0
 
+    tls_cfg = TlsConfig(
+        enabled=bool(getattr(args, "tls", False) or getattr(args, "ca", None) or getattr(args, "cert", None)),
+        ca_file=getattr(args, "ca", None),
+        cert_file=getattr(args, "cert", None),
+        key_file=getattr(args, "key", None),
+        server_hostname=getattr(args, "tls_server_name", None),
+    )
+
     try:
         while True:
-            port_name, ser, dev_info, seq, parser = select_and_connect_port(
-                args.port,
-                args.baud,
-                seq,
-            )
+            try:
+                if getattr(args, "tcp", None):
+                    port_name, ser, dev_info, seq, parser = connect_tcp_transport(
+                        args.tcp,
+                        tls_cfg,
+                        seq,
+                    )
+                else:
+                    port_name, ser, dev_info, seq, parser = select_and_connect_port(
+                        args.port,
+                        args.baud,
+                        seq,
+                    )
+            except (TransportError, ValueError, serial.SerialException, OSError) as exc:
+                print(f"[WARN]  连接失败 ({exc})，2 秒后重试...", flush=True)
+                time.sleep(2.0)
+                continue
+
             if not port_name or ser is None or dev_info is None or parser is None:
-                if args.port:
+                if getattr(args, "tcp", None):
+                    print(f"[WAIT] 无线桥 {args.tcp} 未通过握手，2 秒后重试（不回退串口）...", flush=True)
+                elif args.port:
                     print(f"[WAIT] 指定端口 {args.port} 未通过握手，2 秒后重试...", flush=True)
                 else:
                     print("[WAIT] 未发现通过握手的 STM32 设备，2 秒后重试...", flush=True)
@@ -461,8 +535,9 @@ def run_monitor(args: argparse.Namespace) -> int:
                         vol_changed = False
 
                         # 1. 处理开发板上报帧（DEV_INFO + 页面 2 按键控音 DEV_EVENT）
-                        if ser.in_waiting > 0:
-                            for frame in parser.feed(ser.read(ser.in_waiting)):
+                        rx_bytes = _read_link_nonblocking(ser)
+                        if rx_bytes:
+                            for frame in parser.feed(rx_bytes):
                                 if frame.cmd == Cmd.DEV_INFO:
                                     info = parse_dev_info(frame.payload)
                                     if is_valid_dev_info(info):
@@ -618,11 +693,11 @@ def run_monitor(args: argparse.Namespace) -> int:
                         # 短步进等待，保证按键控音响应极快（~30ms）
                         now_s = time.monotonic()
                         rem = min(next_sys_push - now_s, 0.03)
-                        if rem > 0.001 and ser.in_waiting == 0:
+                        if rem > 0.001 and getattr(ser, "in_waiting", 0) == 0:
                             time.sleep(rem)
 
-            except (serial.SerialException, OSError) as exc:
-                print(f"[DISC] 串口断开 ({exc})，2 秒后自动重连...", flush=True)
+            except (TransportError, serial.SerialException, OSError) as exc:
+                print(f"[DISC] 链路断开 ({exc})，2 秒后自动重连...", flush=True)
                 time.sleep(2.0)
     except KeyboardInterrupt:
         print("\n[EXIT] 已停止 Windows PC 双页监控发送端。")
@@ -637,8 +712,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Windows PC Multi-Page Monitor -> MiniSTM32")
     ap.add_argument("--port", type=str, default=None, help="指定串口号（默认自动探测）")
     ap.add_argument("--baud", type=int, default=115200, help="串口波特率（默认 115200）")
+    ap.add_argument("--tcp", type=str, default=None, help="局域网无线桥地址 HOST:PORT（如 192.168.1.88:9527）")
+    ap.add_argument("--tls", action="store_true", help="对 --tcp 启用 TLS 加密（传入 --ca/--cert 时自动启用）")
+    ap.add_argument("--ca", type=str, default=None, help="验证 ESP32-C3 服务端证书的 CA PEM 路径")
+    ap.add_argument("--cert", type=str, default=None, help="PC 伴侣 mTLS 客户端证书 PEM 路径")
+    ap.add_argument("--key", type=str, default=None, help="PC 伴侣 mTLS 客户端私钥 PEM 路径")
+    ap.add_argument("--tls-server-name", type=str, default=None, help="可选 TLS 服务端证书 CN/SAN 名称")
     ap.add_argument("--interval", type=float, default=1.0, help="系统指标推送周期秒数（默认 1.0s）")
-    ap.add_argument("--city", type=str, default=None, help="覆盖天气城市名（默认按 IP 自动定位）")
+    ap.add_argument("--city", type=str, default=None, help="覆盖天气城市名或显式坐标 lat,lon（默认按 IP 自动定位）")
     ap.add_argument("-v", "--verbose", action="store_true", help="终端打印实时状态")
     return run_monitor(ap.parse_args())
 

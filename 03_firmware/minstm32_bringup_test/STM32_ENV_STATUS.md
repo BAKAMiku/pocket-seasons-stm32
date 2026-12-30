@@ -1,7 +1,7 @@
 # STM32 开发板环境与状态快照（AI 接手上下文）
 
 > **文档定位**：专供个人开发与新接手 AI Agent 直接读取的 **正点原子 MiniSTM32 V3.5 硬件、工具链、烧录命令与最新固件状态快照**。  
-> **快照时间**：`2026-12-29`  
+> **快照时间**：`2026-12-30`  
 > **所属项目**：桌面四季（Pocket Seasons）— MiniSTM32 V3.5 整机主线（见根目录 [README.md](file:///e:/TMP/下载/学习/PCB/README.md) 与 [桌面四季_STM32整机指导手册.md](file:///e:/TMP/下载/学习/PCB/桌面四季_STM32整机指导手册.md)）
 
 ---
@@ -14,9 +14,9 @@
 | **主控芯片** | `STM32F103RCT6`（Cortex-M3，72 MHz 外部 8 MHz HSE，**256 KiB Flash / 48 KiB SRAM**，无硬件 FSMC） |
 | **2.8" TFT-LCD** | **已插牢并实测点亮**，自动识别驱动 IC = **`ILI9341 (ID: 0x9341)`**，16 位 8080 并口横屏 `320×240`；**实测支持电阻触摸 (`XPT2046`)**，占用 `PC0..PC3, PC13` |
 | **板载外设** | `64Mb (8MB)` W25Q64 SPI Flash、`2Kb` AT24C02 EEPROM、RTC、`USB_232 (CH340)`、原生 `USB Slave`、3 按键（`KEY0/KEY1/WK_UP`）、`RESET` 硬件复位键、蓝色自锁 **`ON/OFF`** 硬件电源总开关、2 LED（`LED0` 红 / `LED1` 绿） |
-| **当前有线连接（方案 A）** | **单根 `USB_232 (CH340)` 数据线**（`VID_1A86&PID_7523`，典型 `COM3`），实现**免插拔一键串口烧录 + 实时通信合一**，且板载 `ON/OFF` 电源开关原生可用 |
-| **备用烧录器（方案 B）** | **ST-Link V2**（`USB\VID_0483&PID_3748`，Windows 驱动已就绪；接 20-Pin JTAG 座 `Pin7=SWDIO`, `Pin9=SWCLK`, `Pin4/20=GND` 用于单步调试或救砖） |
-| **待扩展模块** | 阶段 1 **`SCD40`（紫色无 LDO 版，CO₂/温湿度）已焊针接入 `P5` + `VOUT1 (3.3V)` 实测通过**；后续按手册推进 `ESP32-C3`（Wi-Fi 串口桥）→ `PMS5003`（PM2.5/PM10）→ 内置电池电源路径模块 |
+| **当前日常连接（Wi-Fi + ST-Link，推荐）** | **ESP32-C3 SuperMini 无线桥**常驻接 `P4`（`PA9/PA10`，拔除 `P4` 两颗 CH340 跳帽）+ **ST-Link V2**（`USB\VID_0483&PID_3748`，20-Pin 灰排线直连 JTAG/SWD 座，已实测不反灌供电）；`USB_232` 仅作唯一 5 V 供电入口。实现**无线数据推送/控音 + ST-Link 不断 Wi-Fi 一键烧录** |
+| **维护串口连接（方案 A，备用）** | 拔掉 ESP32-C3 的 `PA9/PA10` 并插回 `P4` 两颗跳帽后，用单根 `USB_232 (CH340)` 数据线（`VID_1A86&PID_7523`，典型 `COM3`）执行串口一键烧录与有线联调 |
+| **已实机扩展模块** | 阶段 1 **`SCD40`**（紫色无 LDO 版，接 `P5 + VOUT1 3.3V`）实测通过；阶段 2 **`ESP32-C3 SuperMini`**（MAC `00:FB:4A:E6:61:2C`，`21=TX→PA10`、`20=RX→PA9`、底板 `5V/GND` 供电，`192.168.31.137:9527`，`RSSI -49 dBm`）实测通过；后续按手册推进阶段 3 `PMS5003` → 阶段 4 内置电池与外壳 |
 
 ---
 
@@ -26,9 +26,10 @@
 | :--- | :--- |
 | **操作系统 / Shell** | Windows 10/11，Windows PowerShell 5.1（不支持 `&&`，需用 `;`） |
 | **Python** | `C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe`（`Python 3.10.6`） |
-| **已安装 Python 伴侣依赖** | `pyserial`、`numpy`、`psutil (7.2.2)`、`pycaw (20260927)`、`comtypes (1.5.1)`、`winsdk (1.0.0b10)`、`sounddevice`、`Pillow` |
+| **已安装 Python 伴侣依赖** | `pyserial`、`numpy`、`psutil (7.2.2)`、`cryptography`、`pycaw (20260927)`、`comtypes (1.5.1)`、`winsdk (1.0.0b10)`、`sounddevice`、`Pillow` |
 | **PlatformIO CLI** | **`PlatformIO Core 6.2.0`**<br>绝对路径：`C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe` |
 | **STM32 平台与工具** | `ststm32 @ 20.1.0` / `framework-arduinoststm32 @ 4.30100.0 (3.1.0)` / `toolchain-gccarmnoneeabi @ 1.120301.0 (12.3.1)` / `tool-stm32flash @ 0.7.0` / `tool-openocd @ 3.1200.7 (12.0)`（均已缓存本机） |
+| **ESP32-C3 平台与工具** | `espressif32 @ 9.0.0` / `framework-arduinoespressif32 @ 4.40000.0 (4.0.0)` / `toolchain-riscv32-esp @ 15.2.0+20251204` / `tool-esptool @ 2.50400.0 (5.4.0)`（均已缓存本机） |
 
 ### ⚠️ 关键本机踩坑与已解决约束（新 AI 必读）
 1. **中文路径导致 GNU `ld.exe` 链接失败**：
@@ -47,7 +48,12 @@
 6. **游戏开发遥控器握持确认铁律**：
    - 开发任何支持红外遥控的游戏页面前，**必须先与用户确认遥控器是竖直拿取还是横置（例如左旋 90° 横握）**，再确定方向与动作键位映射。
 7. **固件修改后自动烧录闭环铁律**：
-   - **每次修改固件代码并编译通过后，必须直接停掉运行中的 `pc_monitor.py` → 执行 `minstm32_serial` 烧录进设备（`COM3`）→ 重启 `pc_monitor.py`**，保持实机与伴侣端始终处于最新运行态。
+   - **当前常驻模式（Wi-Fi + ST-Link）**：直接执行 `pio run -e minstm32_f103rc -t upload`（经 20-Pin SWD 烧录，无需停掉无线 `pc_monitor.py` 或拔插 `P4` 跳帽，复位后 1 秒内自动触发 `DEV_INFO` 全页补推）；
+   - **纯串口维护模式（`P4` 插回 CH340 跳帽时）**：停掉 `pc_monitor.py` → `minstm32_serial` 烧录（`COM3`）→ 重启 `pc_monitor.py`。
+8. **ESP32-C3 SuperMini 已验证硬件踩坑与适配**：
+   - **全新空片反复 USB 断开（咚咚咚）**：按住右侧 `BOOT` 键不放 → 短按左侧 `RST` 键 → 松开 `BOOT` 键进入稳定 ROM 下载口（`VID:PID=303A:1001`）；首次从手动下载模式烧录完需单按一次 `RST` 或重插 Type-C 启动用户固件。
+   - **陶瓷天线 Wi-Fi 关联失败（`status=6`）**：必须在 `WiFi.begin()` 后设置 `WiFi.setTxPower(WIFI_POWER_8_5dBm)`（默认 20 dBm 易致射频反射/供电跌落关联失败）；实测降至 8.5 dBm 后立即连上 `K2P_2.4G`（`RSSI = -49 dBm`）。
+   - **Flash 模式与中文路径**：`03_firmware/esp32c3_wifi_bridge/platformio.ini` 已固化 `board_build.flash_mode = dio` 与 `build_dir = C:/pio_build/esp32c3_wifi_bridge`。
 
 ---
 
@@ -104,22 +110,29 @@
 - [data_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/data_feeds.py)：天气与金融行情数据源。
 - [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & [test_protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_protocol.py) / [test_handshake.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_handshake.py) / [test_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_feeds.py)：二进制帧协议编解码与单元测试（10/10 通过）。
 
+### 4.3 ESP32-C3 无线串口桥工程：`03_firmware/esp32c3_wifi_bridge/`
+- **当前分支与提交**：`feat/wifi-bridge`（`e7aad78`），支持明文 TCP（当前日常家用）与 mTLS 双向认证（通过 `BRIDGE_ENABLE_MTLS` 一键切换，[gen_mtls_certs.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/gen_mtls_certs.py) 生成证书）。
+- **已验证特性**：单客户端门禁、TCP Keepalive + 15 s 空闲死连接清理、Wi-Fi 掉线主动清理客户端、128 B / 4 ms 分批写入 UART1 防 603 B 突发溢出、`WIFI_POWER_8_5dBm` + `dio` 模式；实机在 `192.168.31.137:9527`（`RSSI -49 dBm`）完成无线握手、多页实时推送、无线反向控音（`40% → 48%`）与 ST-Link 不断 Wi-Fi 一键烧录无缝恢复。
+
 ---
 
 ## 5. 一键编译、烧录与联调命令
 
 ```powershell
-# 1. 编译固件（默认方案 A：minstm32_serial）
-Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run
+# 1. 编译 STM32 固件
+Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_f103rc
 
-# 2. 方案 A：单根 USB_232 (COM3) 一键串口烧录（先停 pc_monitor.py）
-Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_serial -t upload --upload-port COM3
-
-# 3. 方案 B：ST-Link V2 SWD 烧录（备用/救砖）
+# 2. 方案 B（当前常驻推荐）：ST-Link V2 SWD 一键烧录（Wi-Fi 不断线，无需停无线 pc_monitor.py）
 Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_f103rc -t upload
 
-# 4. 启动 Windows PC 伴侣端
-& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' -v
+# 3. 方案 A（维护备用）：插回 P4 跳帽后用 USB_232 (COM3) 串口烧录（先停 pc_monitor.py）
+Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup_test'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e minstm32_serial -t upload --upload-port COM3
+
+# 4. 编译并烧录 ESP32-C3 无线桥（需先断开底板 5V 线，单独插电脑 Type-C）
+Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\esp32c3_wifi_bridge'; & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\Scripts\pio.exe' run -e esp32c3_supermini -t upload --upload-port COM5
+
+# 5. 启动 Windows PC 伴侣端（无线 Wi-Fi 桥模式）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' --tcp 192.168.31.137:9527 -v
 ```
 
 ---
@@ -127,7 +140,6 @@ Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup
 ## 6. 下一步开发待办（对接指导手册阶段 1–4 与板载扩展）
 
 1. **阶段 1（CO₂ 硬件接入与失效恢复实机验收）**：SCD40 基础接入与呼气响应已实机通过（`TBD-02`）；待补做单板复位（传感器保电）与断流恢复切页触摸实机验收（`P1-1-04`），并补测裸板电流。
-2. **板载红外遥控与坦克大战**：✅ 已完成（32 位 `TIM5` 时间戳修复实测 `F=19/R=12/E=0/GLT=0`、P7 电池/键位诊断 UI、`read_ir_diag.py` 抓包工具、P7 点击进入坦克大战，已合入 `main` 并打标签 `v2.9.1`）。
-3. **P8 俄罗斯方块**：✅ 已完成（`PAGE_TETRIS = 7`, `PAGE_COUNT = 8`，`tetris_core` 4/4 主机测试通过，20×10 局部脏矩形低 CPU 渲染，遥控器左旋 90° 横握映射，`COM3` 烧录验证通过并已合入 `main`）。
-4. **阶段 2（Wi-Fi）**：抽出 `pc_monitor.py` 传输层支持局域网 TLS/TCP 连接 ESP32-C3 无线串口桥；实测并增大 STM32 串口接收缓冲应对 603 B 切页突发；按需评估 `0x83` 环境上报。
-5. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。目前 [02_mechanical/pocket_seasons_3d_draft.html](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_3d_draft.html) 与 [02_mechanical/pocket_seasons_draft.scad](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_draft.scad) 已更新至 **`v1.1` 外壳预留版**（已按外部评审修正 SCD40 净空、PM 进排风隔板，并提前预留机顶 SD 导向槽+防尘盲盖与右上麦克风声学位；录音/SD 内部硬件实现暂缓待定）。
+2. **板载红外遥控、坦克大战与 P8 俄罗斯方块**：✅ 已完成并合入 `main`（`v2.9.1` / `v2.9.3`）。
+3. **阶段 2（Wi-Fi 无线串口桥）**：✅ 已实机验证通过（`feat/wifi-bridge` `e7aad78`；PC 端 `transport.py` / `pc_monitor.py --tcp` / `gen_mtls_certs.py` 13/13 单测通过；ESP32-C3 SuperMini 无线推送、无线控音与 ST-Link 不断 Wi-Fi 一键烧录无缝恢复均已实机通过；当前保持明文 TCP 家用，后续封箱或公网/办公环境可一键切 mTLS，并按需评估 `0x83` 环境上报）。
+4. **阶段 3–4（PM + 电池与外壳）**：接入 PMS5003（`PA3` 只收 + `PA4` SET）、内置电池电源路径与外电检测，完成 3D 打印外壳三轮试装与 24 小时回归验收。目前 [02_mechanical/pocket_seasons_3d_draft.html](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_3d_draft.html) 与 [02_mechanical/pocket_seasons_draft.scad](file:///e:/TMP/下载/学习/PCB/02_mechanical/pocket_seasons_draft.scad) 已更新至 **`v1.1` 外壳预留版**（已按外部评审修正 SCD40 净空、PM 进排风隔板，并提前预留机顶 SD 导向槽+防尘盲盖与右上麦克风声学位；录音/SD 内部硬件实现暂缓待定）。

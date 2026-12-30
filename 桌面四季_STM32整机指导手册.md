@@ -122,6 +122,8 @@
 
 建议先试 512 B 接收缓冲、分段刷屏、绘图前后排空串口，并让桥分批发送。记录最久没有读取串口的时间及溢出、CRC 错误和丢帧数。最终按实测决定缓冲大小，编译时复核静态 RAM 增量。
 
+> **2026-12-30 阶段 2 实机记录（已验证通过）**　已在 ESP32-C3 SuperMini（MAC `00:FB:4A:E6:61:2C`，`21=TX→PA10`、`20=RX→PA9`、底板 `5V/GND` 供电，拔除 `P4` 跳帽）上实机验证 `03_firmware/esp32c3_wifi_bridge` 与 `pc_monitor.py --tcp 192.168.31.137:9527`。关键实测：`board_build.flash_mode = dio` + `WIFI_POWER_8_5dBm` 解决 SuperMini 陶瓷天线关联问题（实测 `RSSI = -49 dBm`）；单客户端拒绝并发、TCP Keepalive + 15 s 空闲清理、STM32 512 B RX 环 + 绘图前后双排空、无线多页推送、无线反向控音（`40% → 48%`）与 ST-Link 20-Pin 不断 Wi-Fi 一键烧录无缝恢复均已通过；主机回环与 mTLS 单元测试 `13/13` 通过。家用内网当前保持明文 TCP，mTLS 双向认证代码与 `gen_mtls_certs.py` 已就绪可随时切换。
+
 > **环境上报仍是提案**　沿用 0x83 版本 1、12 B 负载，含PM、CO₂、温湿度三组有效位和演示标记。电脑在线时每 5 秒发一次，帧中无效值填零，日志按有效位留空，保留合法零值。演示数据不入真实日志。电池和网络另定义消息。离线不积压，长时历史记录留到有明确需求时再做。
 
 技术参考 · [C3 模组](https://documentation.espressif.com/esp32-c3-mini-1_datasheet_en.pdf) · [串口驱动](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-reference/peripherals/uart.html) · [ESP-TLS](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-reference/protocols/esp_tls.html) · [Python ssl](https://docs.python.org/3/library/ssl.html)

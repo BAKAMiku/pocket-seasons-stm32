@@ -11,23 +11,29 @@
 
 ## 文件说明
 
-- `pc_monitor.py`：主力伴侣程序（串口自动探测、断线重连、多页数据推送、反向控音）。
+- `pc_monitor.py`：主力伴侣程序（串口自动探测 / 局域网 TCP & mTLS 无线桥连接、断线重连、多页数据推送、反向控音）。
+- `transport.py`：统一非阻塞字节流传输抽象（`SerialTransport` + `TcpTlsTransport`）。
+- `gen_mtls_certs.py`：阶段 2 本地 mTLS 双向认证自签证书生成工具（同时生成 ESP32-C3 `bridge_certs.h`）。
 - `data_feeds.py`：天气与金融行情网络数据源采集模块。
 - `protocol.py`：二进制紧凑帧编解码与 CRC-16/CCITT-FALSE 校验。
-- `test_protocol.py`：协议单元测试。
+- `test_protocol.py` / `test_handshake.py` / `test_feeds.py` / `test_transport_loopback.py`：协议、握手、数据源与无线桥回环单元测试。
 - `requirements.txt`：Python 依赖清单。
 
 ## 快速运行
 
 ```powershell
-# 1. 运行协议单元测试
+# 1. 运行全部单元测试（含阶段 2 TCP/mTLS 603 B 突发回环测试）
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -m unittest discover -s 'e:\TMP\下载\学习\PCB\04_pc_companion' -v
 
-# 2. 自动探测 COM 口并启动监控/媒体/天气/行情推送
+# 2. 有线模式：自动探测 COM 口或指定串口启动
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' -v
-
-# 3. 指定串口启动（例如 COM3）
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' --port COM3 -v
+
+# 3. 阶段 2 无线模式（明文 TCP 首次联调；失败绝不回退抢占下载串口）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' --tcp 192.168.1.88:9527 -v
+
+# 4. 阶段 2 无线模式（推荐日常：mTLS 双向证书认证）
+& 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -u 'e:\TMP\下载\学习\PCB\04_pc_companion\pc_monitor.py' --tcp 192.168.1.88:9527 --ca 'e:\TMP\下载\学习\PCB\04_pc_companion\certs\ca.crt' --cert 'e:\TMP\下载\学习\PCB\04_pc_companion\certs\pc_client.crt' --key 'e:\TMP\下载\学习\PCB\04_pc_companion\certs\pc_client.key' --tls-server-name pocket-seasons-bridge.local -v
 ```
 
 ## 安装依赖（如需在新环境配置）
@@ -36,5 +42,5 @@
 & 'C:\Users\zachary\AppData\Local\Programs\Python\Python310\python.exe' -m pip install -r 'e:\TMP\下载\学习\PCB\04_pc_companion\requirements.txt'
 ```
 
-## 阶段 2 扩展规划
-- 抽出 `pc_monitor.py` 传输连接层，与 `protocol.py` 共用，新增局域网 TCP/TLS 无线模式连接 ESP32-C3 串口桥（保留有线串口回退），并接入 `0x83` 室内环境上报日志记录。
+## 阶段 2 无线桥说明
+- 已完成 `transport.py` 传输层抽离、`pc_monitor.py` `--tcp`/`--tls`/mTLS 接入、`gen_mtls_certs.py` 证书生成与 `test_transport_loopback.py` 回环验证；ESP32-C3 桥接固件位于 `03_firmware/esp32c3_wifi_bridge/`。后续按需接入 `0x83` 室内环境上报日志记录。

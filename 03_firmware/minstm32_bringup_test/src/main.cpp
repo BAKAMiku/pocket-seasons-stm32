@@ -648,7 +648,7 @@ void loop() {
         mcuBarUpdate(mcuStats);
     }
 
-    // 1. 双通道非阻塞解析二进制帧（含独立残帧超时淘汰）
+    // 1. 双通道非阻塞解析二进制帧（含独立残帧超时淘汰；绘图前后双排空应对 603 B 切页突发）
     pollTransport(Serial, g_usbParser, ps_proto::PortId::PORT_USB, now);
     pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, now);
 
@@ -1033,6 +1033,13 @@ void loop() {
         if (tetrisTick(now)) {
             didWork = true;
         }
+    }
+
+    // 5.5 绘图后立即再次排空串口接收环，降低 603 B 切页突发在重绘期间的溢出风险
+    if (didWork) {
+        uint32_t postDrawMs = millis();
+        pollTransport(Serial, g_usbParser, ps_proto::PortId::PORT_USB, postDrawMs);
+        pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, postDrawMs);
     }
 
     // 6. 统计单片机自身 CPU 活跃耗时，并每 500ms 刷新底部 MCU 监控图形条
