@@ -99,6 +99,45 @@ static bool     g_wifiConnected    = false;
 static uint32_t g_lastWifiStatusMs = 0;
 constexpr uint32_t WIFI_STATUS_TIMEOUT_MS = 6000UL;
 
+// 睡眠模式状态（无操作 15 分钟自动降亮度至 1%，仅支持触摸或 WK_UP 唤醒）
+constexpr uint32_t SLEEP_IDLE_TIMEOUT_MS = 15UL * 60UL * 1000UL;
+constexpr uint8_t  SLEEP_BACKLIGHT_PCT   = 1U;
+constexpr uint8_t  AWAKE_BACKLIGHT_PCT   = 100U;
+
+static bool     g_sleepActive        = false;
+static uint32_t g_lastUserActivityMs = 0;
+static uint32_t g_lastSleepDrawMs    = 0;
+static uint8_t  g_sleepLastMinute    = 255U;
+
+static inline void noteUserActivity(uint32_t now) {
+    g_lastUserActivityMs = now;
+}
+
+static void enterSleepMode(uint32_t now) {
+    if (g_sleepActive) return;
+    g_sleepActive     = true;
+    g_lastSleepDrawMs = now;
+    g_sleepLastMinute = 255U;
+    if (g_app.page == PAGE_TETRIS) {
+        tetrisOnLeavePage();
+    }
+    lcdSetBacklightPercent(SLEEP_BACKLIGHT_PCT);
+}
+
+static void exitSleepMode(uint32_t now) {
+    if (!g_sleepActive) return;
+    g_sleepActive        = false;
+    g_lastUserActivityMs = now;
+    lcdSetBacklightPercent(AWAKE_BACKLIGHT_PCT);
+    touchReset(now);
+    g_app.statsDirty   = true;
+    g_app.mediaDirty   = true;
+    g_app.weatherDirty = true;
+    g_app.marketsDirty = true;
+    g_app.envDirty     = true;
+    g_app.irDirty      = true;
+}
+
 static inline uint16_t rdU16LE(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -433,8 +472,17 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
             break;
 
         case ps_proto::CMD_DISPLAY_CTRL:
-            if (f.len >= 1) {
-                lcdSetBacklight(f.payload[0] > 0);
+            if (f.len >= 2 && f.payload[1] == 1U) {
+                enterSleepMode(now);
+                if (f.payload[0] > 0 && f.payload[0] <= 100U) {
+                    lcdSetBacklightPercent(f.payload[0]);
+                }
+            } else if (f.len >= 1) {
+                if (g_sleepActive && f.payload[0] > SLEEP_BACKLIGHT_PCT) {
+                    exitSleepMode(now);
+                }
+                uint8_t pct = (f.payload[0] == 0U) ? 0U : ((f.payload[0] <= 100U) ? f.payload[0] : 100U);
+                lcdSetBacklightPercent(pct);
             }
             break;
 
@@ -507,6 +555,12 @@ static void adjustVolumeByStep(int8_t dir) {
 }
 
 static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
+    // 睡眠模式下仅支持触摸或 WK_UP 唤醒，屏蔽红外操作与红灯闪烁
+    if (g_sleepActive) {
+        return;
+    }
+    noteUserActivity(now);
+
     // 收到红外信号，DS0 红灯点亮 25ms 提示
     g_irRedLedActive  = true;
     g_irRedLedStartMs = now;
@@ -714,6 +768,7 @@ void setup() {
     aquariumDrawStatic(false);
     mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
     g_app.uiDirtyStatic = false;
+    g_lastUserActivityMs = millis();
 }
 
 void loop() {
@@ -886,10 +941,15 @@ void loop() {
         digitalWrite(PIN_LED_GREEN, LOW);
     }
 
-    // 4. 按键交互
-    //    - WK_UP : 30ms 防抖 + 上升沿单次触发向后翻页（长按不持续切换）
-    //    - KEY0  : 页面 1 禁用；页面 2 减少音量 (160ms 步进，支持长按微调音量)
-    //    - KEY1  : 页面 1 禁用；页面 2 增加音量 (160ms 步进，支持长按微调音量)
+    // 3.5 无操作 15 分钟自动进入睡眠模式（亮度降至 5%，仅支持触摸或 WK_UP 唤醒）
+    if (!g_sleepActive && ((uint32_t)(now - g_lastUserActivityMs) >= SLEEP_IDLE_TIMEOUT_MS)) {
+        enterSleepMode(now);
+    }
+
+    // 4. 按键与全局触摸交互
+    //    - WK_UP : 30ms 防抖 + 上升沿单次触发（睡眠/息屏时仅唤醒，唤醒态向后翻页）
+    //    - 触摸  : 全页统一轮询；睡眠/息屏时仅唤醒并吞掉本次点击，防止误触页面
+    //    - KEY0/KEY1 : 睡眠模式下屏蔽（仅支持触摸或 WK_UP 唤醒）
     //    - RESET : 硬件强制重启
     bool wkupRaw = (digitalRead(PIN_WKUP) == HIGH);
     if (wkupRaw != wkupLastRaw) {
@@ -899,26 +959,50 @@ void loop() {
     if ((now - wkupChangeMs >= 30UL) && (wkupRaw != wkupStableHigh)) {
         wkupStableHigh = wkupRaw;
         if (wkupStableHigh) {
-            if (!lcdIsBacklightOn()) {
+            if (g_sleepActive) {
+                exitSleepMode(now);
+            } else if (!lcdIsBacklightOn()) {
                 lcdSetBacklight(true);
                 touchReset(now);
+                noteUserActivity(now);
             } else {
+                noteUserActivity(now);
                 // 仅在确认的按下上升沿触发一次翻页
                 switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1) % PAGE_COUNT), now);
             }
         }
     }
 
-    if (g_app.page == PAGE_MEDIA && (now - lastKeyMs >= 160UL)) {
+    int16_t tapX = 0, tapY = 0;
+    bool hasTouch = touchPollClick(now, tapX, tapY);
+    if (hasTouch) {
+        if (g_sleepActive) {
+            exitSleepMode(now);
+            hasTouch = false;
+        } else if (!lcdIsBacklightOn()) {
+            lcdSetBacklight(true);
+            touchReset(now);
+            noteUserActivity(now);
+            hasTouch = false;
+        } else {
+            noteUserActivity(now);
+        }
+    }
+
+    if (g_sleepActive) {
+        // 睡眠模式下屏蔽 KEY0/KEY1 与页面触摸事件，仅支持触摸或 WK_UP 唤醒
+    } else if (g_app.page == PAGE_MEDIA && (now - lastKeyMs >= 160UL)) {
         if (digitalRead(PIN_KEY0) == LOW) {
             lastKeyMs = now;
+            noteUserActivity(now);
             adjustVolumeByStep(-1);
         } else if (digitalRead(PIN_KEY1) == LOW) {
             lastKeyMs = now;
+            noteUserActivity(now);
             adjustVolumeByStep(+1);
         }
     } else if (g_app.page == PAGE_AQUARIUM) {
-        // 页面 3：KEY0 边沿防抖触发喂食
+        // 页面 1：KEY0 边沿防抖触发喂食
         bool k0Low = (digitalRead(PIN_KEY0) == LOW);
         if (k0Low != k0FeedLastRaw) {
             k0FeedLastRaw = k0Low;
@@ -927,37 +1011,27 @@ void loop() {
         if ((now - k0FeedChangeMs >= 30UL) && (k0Low != k0FeedStableLow)) {
             k0FeedStableLow = k0Low;
             if (k0FeedStableLow) {
+                noteUserActivity(now);
                 aquariumFeed();
             }
         }
 
-        // 页面 3：触屏点击喂食（内置防误触、按压/抬手防抖、350ms 冷却与切页保护）
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
+        // 页面 1：触屏点击喂食（内置防误触、按压/抬手防抖、350ms 冷却与切页保护）
+        if (hasTouch) {
             aquariumFeedAt(tapX);
         }
     } else if (g_app.page == PAGE_CLOCK) {
         // 页面 4：触屏点击切换四季主题配色
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
-            if (!lcdIsBacklightOn()) {
-                lcdSetBacklight(true);
-            } else {
-                clockWeatherCycleSeason();
-                g_app.uiDirtyStatic = true;
-                g_app.weatherDirty = true;
-            }
+        if (hasTouch) {
+            clockWeatherCycleSeason();
+            g_app.uiDirtyStatic = true;
+            g_app.weatherDirty = true;
         }
     } else if (g_app.page == PAGE_MARKETS) {
         // 页面 5：触屏点击切换日内(1D) / 年线(1Y)视图
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
-            if (!lcdIsBacklightOn()) {
-                lcdSetBacklight(true);
-            } else {
-                marketsToggleRange();
-                g_app.marketsDirty = true;
-            }
+        if (hasTouch) {
+            marketsToggleRange();
+            g_app.marketsDirty = true;
         }
     } else if (g_app.page == PAGE_ENV) {
         // 页面 6：KEY0 切换趋势通道 (TEMP&RH/CO2/PM)，KEY1 切换诊断视图，触控点击三模块直切统计图
@@ -969,6 +1043,7 @@ void loop() {
         if ((now - k0EnvChangeMs >= 30UL) && (k0Low != k0EnvStableLow)) {
             k0EnvStableLow = k0Low;
             if (k0EnvStableLow) {
+                noteUserActivity(now);
                 envUiCycleTrendChannel();
                 g_app.envDirty = true;
             }
@@ -982,18 +1057,14 @@ void loop() {
         if ((now - k1EnvChangeMs >= 30UL) && (k1Low != k1EnvStableLow)) {
             k1EnvStableLow = k1Low;
             if (k1EnvStableLow) {
+                noteUserActivity(now);
                 envUiToggleDiagMode();
                 g_app.envDirty = true;
             }
         }
 
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
-            if (!lcdIsBacklightOn()) {
-                lcdSetBacklight(true);
-            } else if (tapX >= 0 && tapY >= 0 && envUiHandleTouch((uint16_t)tapX, (uint16_t)tapY)) {
-                g_app.envDirty = true;
-            }
+        if (hasTouch && tapX >= 0 && tapY >= 0 && envUiHandleTouch((uint16_t)tapX, (uint16_t)tapY)) {
+            g_app.envDirty = true;
         }
     } else if (g_app.page == PAGE_IR) {
         // 页面 7：
@@ -1007,6 +1078,7 @@ void loop() {
         if ((now - k0IrChangeMs >= 30UL) && (k0Low != k0IrStableLow)) {
             k0IrStableLow = k0Low;
             if (k0IrStableLow && !g_app.irGameActive) {
+                noteUserActivity(now);
                 irTestToggleCaptureMode();
                 g_app.irDirty = true;
             }
@@ -1020,6 +1092,7 @@ void loop() {
         if ((now - k1IrChangeMs >= 30UL) && (k1Low != k1IrStableLow)) {
             k1IrStableLow = k1Low;
             if (k1IrStableLow) {
+                noteUserActivity(now);
                 if (g_app.irGameActive) {
                     g_app.irGameActive  = false;
                     g_app.uiDirtyStatic = true;
@@ -1033,11 +1106,8 @@ void loop() {
             }
         }
 
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
-            if (!lcdIsBacklightOn()) {
-                lcdSetBacklight(true);
-            } else if (!g_app.irGameActive) {
+        if (hasTouch) {
+            if (!g_app.irGameActive) {
                 g_app.irGameActive  = true;
                 tankBattleEnter(now);
                 g_app.uiDirtyStatic = true;
@@ -1059,6 +1129,7 @@ void loop() {
         if ((now - k0TetChangeMs >= 30UL) && (k0Low != k0TetStableLow)) {
             k0TetStableLow = k0Low;
             if (k0TetStableLow) {
+                noteUserActivity(now);
                 tetrisOnBoardKey0(now);
             }
         }
@@ -1071,21 +1142,17 @@ void loop() {
         if ((now - k1TetChangeMs >= 30UL) && (k1Low != k1TetStableLow)) {
             k1TetStableLow = k1Low;
             if (k1TetStableLow) {
+                noteUserActivity(now);
                 tetrisOnBoardKey1(now);
             }
         }
 
-        int16_t tapX = 0, tapY = 0;
-        if (touchPollClick(now, tapX, tapY)) {
-            if (!lcdIsBacklightOn()) {
-                lcdSetBacklight(true);
-            } else {
-                tetrisOnTouch(tapX, tapY, now);
-            }
+        if (hasTouch) {
+            tetrisOnTouch(tapX, tapY, now);
         }
     }
 
-    // 5. 页面刷新
+    // 5. 页面刷新（睡眠模式下仅维持必要低频刷新，暂停高频动画与游戏循环）
     bool didWork = false;
     if (g_app.page == PAGE_SYSMON) {
         if (g_app.uiDirtyStatic) {
@@ -1096,9 +1163,10 @@ void loop() {
             g_app.statsDirty = true;
             didWork = true;
         }
-        if (g_app.statsDirty) {
+        if (g_app.statsDirty && (!g_sleepActive || ((uint32_t)(now - g_lastSleepDrawMs) >= 5000UL))) {
             sysmonUpdate(g_app.stats, g_app.online, g_app.themeIdx);
             g_app.statsDirty = false;
+            if (g_sleepActive) g_lastSleepDrawMs = now;
             didWork = true;
         }
     } else if (g_app.page == PAGE_MEDIA) {
@@ -1110,9 +1178,10 @@ void loop() {
             g_app.mediaDirty = true;
             didWork = true;
         }
-        if (g_app.mediaDirty) {
+        if (g_app.mediaDirty && (!g_sleepActive || ((uint32_t)(now - g_lastSleepDrawMs) >= 5000UL))) {
             mediaUiUpdate(g_app.media, g_app.online);
             g_app.mediaDirty = false;
+            if (g_sleepActive) g_lastSleepDrawMs = now;
             didWork = true;
         }
     } else if (g_app.page == PAGE_AQUARIUM) {
@@ -1124,7 +1193,17 @@ void loop() {
             lastAqFrameMs = 0;
             didWork = true;
         }
-        if (now - lastAqFrameMs >= 40UL) { // 25 FPS 丝滑游动动画
+        if (g_sleepActive) {
+            // 睡眠模式暂停 25 FPS 游动动画，仅在分钟变化时更新一次顶部时钟与画面
+            uint8_t showH, showM, showS;
+            getDisplayClock(showH, showM, showS);
+            if (showM != g_sleepLastMinute) {
+                g_sleepLastMinute = showM;
+                lastAqFrameMs = now;
+                aquariumTick(now, g_app.online, showH, showM, showS);
+                didWork = true;
+            }
+        } else if (now - lastAqFrameMs >= 40UL) { // 25 FPS 丝滑游动动画
             lastAqFrameMs = now;
             uint8_t showH, showM, showS;
             getDisplayClock(showH, showM, showS);
@@ -1142,7 +1221,8 @@ void loop() {
             lastClockAnimMs = 0;
             didWork = true;
         }
-        if (g_app.weatherDirty || (now - lastClockAnimMs >= 250UL)) {
+        uint32_t clockIntervalMs = g_sleepActive ? 1000UL : 250UL;
+        if (g_app.weatherDirty || (now - lastClockAnimMs >= clockIntervalMs)) {
             lastClockAnimMs = now;
             RtcDateTime rt = {};
             uint8_t showH, showM, showS;
@@ -1178,7 +1258,8 @@ void loop() {
             lastEnvUiTickMs = 0;
             didWork = true;
         }
-        if (g_app.envDirty || (now - lastEnvUiTickMs >= 1000UL)) {
+        uint32_t envIntervalMs = g_sleepActive ? 10000UL : 1000UL;
+        if (g_app.envDirty || (now - lastEnvUiTickMs >= envIntervalMs)) {
             lastEnvUiTickMs = now;
             uint8_t showH, showM, showS;
             getDisplayClock(showH, showM, showS);
@@ -1195,7 +1276,7 @@ void loop() {
                 g_app.uiDirtyStatic = false;
                 didWork = true;
             }
-            if (tankBattleTick(now)) {
+            if (!g_sleepActive && tankBattleTick(now)) {
                 didWork = true;
             }
         } else {
@@ -1208,7 +1289,7 @@ void loop() {
                 lastIrUiTickMs = 0;
                 didWork = true;
             }
-            if (g_app.irDirty || (now - lastIrUiTickMs >= 80UL)) {
+            if (!g_sleepActive && (g_app.irDirty || (now - lastIrUiTickMs >= 80UL))) {
                 lastIrUiTickMs = now;
                 irTestUpdate(irReceiverStats(), irReceiverPinLevel(), g_app.online, now);
                 g_app.irDirty = false;
@@ -1223,7 +1304,7 @@ void loop() {
             g_app.uiDirtyStatic = false;
             didWork = true;
         }
-        if (tetrisTick(now)) {
+        if (!g_sleepActive && tetrisTick(now)) {
             didWork = true;
         }
     }
@@ -1239,7 +1320,8 @@ void loop() {
         statusIconsDraw(false);
     }
 
-    // 6. 统计单片机自身 CPU 活跃耗时，并每 500ms 刷新底部 MCU 监控图形条
+    // 6. 统计单片机自身 CPU 活跃耗时，并每 500ms（睡眠态每 5s）刷新底部 MCU 监控图形条
+    static uint32_t lastMcuBarDrawMs = 0;
     uint32_t loopEndUs = micros();
     if (didWork) {
         mcuBusyUs += (loopEndUs - loopStartUs);
@@ -1251,7 +1333,10 @@ void loop() {
         mcuStats.cpuPct   = (uint8_t)cpu;
         mcuStats.ramPct   = mcuMeasureRamPct();
         mcuStats.flashPct = mcuMeasureFlashPct();
-        mcuBarUpdate(mcuStats);
+        if (!g_sleepActive || ((uint32_t)(now - lastMcuBarDrawMs) >= 5000UL)) {
+            mcuBarUpdate(mcuStats);
+            lastMcuBarDrawMs = now;
+        }
         mcuBusyUs = 0;
         mcuWinStartUs = micros();
     }

@@ -5,6 +5,8 @@
 
 #include "lcd_driver.h"
 
+#include <HardwareTimer.h>
+
 // PC6=RD, PC7=WR, PC8=RS, PC9=CS, PC10=BL
 #define LCD_RD_SET()  (GPIOC->BSRR = GPIO_PIN_6)
 #define LCD_RD_CLR()  (GPIOC->BRR  = GPIO_PIN_6)
@@ -19,7 +21,31 @@
 
 static uint16_t s_lcdId = 0x0000;
 static bool s_isIli9325 = false;
-static bool s_backlightOn = false;
+static uint8_t s_backlightPct = 0;
+
+// PC10 无硬件 TIM 复用通道，使用空闲基本定时器 TIM6 做双沿动态重装软 PWM（250Hz，CPU < 0.1%）
+constexpr uint16_t BL_PWM_PERIOD_US    = 4000U; // 250 Hz（4ms 周期，无可见频闪）
+constexpr uint16_t BL_PWM_MIN_PULSE_US = 20U;   // 最小安全脉宽 20us（0.5%）
+
+static HardwareTimer*    s_blTimer    = nullptr;
+static volatile bool     s_blPwmHigh  = false;
+static volatile uint16_t s_blOnTicks  = 200U;
+static volatile uint16_t s_blOffTicks = 3800U;
+
+static void onBacklightTimer() {
+    if (s_blPwmHigh) {
+        LCD_BL_OFF();
+        s_blPwmHigh = false;
+        TIM6->ARR = (uint16_t)(s_blOffTicks - 1U);
+    } else {
+        LCD_BL_ON();
+        s_blPwmHigh = true;
+        TIM6->ARR = (uint16_t)(s_blOnTicks - 1U);
+    }
+    if (TIM6->CNT >= TIM6->ARR) {
+        TIM6->CNT = 0;
+    }
+}
 
 static inline void lcdDataOutMode() {
     GPIOB->CRL = 0x33333333UL;
@@ -197,8 +223,7 @@ uint16_t lcdInit() {
         delay(20);
     }
 
-    LCD_BL_ON();
-    s_backlightOn = true;
+    lcdSetBacklightPercent(100U);
     return s_lcdId;
 }
 
@@ -206,17 +231,71 @@ uint16_t lcdGetId() {
     return s_lcdId;
 }
 
-void lcdSetBacklight(bool on) {
-    s_backlightOn = on;
-    if (on) {
-        LCD_BL_ON();
-    } else {
-        LCD_BL_OFF();
+void lcdSetBacklightPercent(uint8_t pct) {
+    if (pct > 100U) {
+        pct = 100U;
     }
+    s_backlightPct = pct;
+
+    if (pct == 0U) {
+        if (s_blTimer) {
+            s_blTimer->pause();
+        }
+        s_blPwmHigh = false;
+        LCD_BL_OFF();
+        return;
+    }
+
+    if (pct >= 100U) {
+        if (s_blTimer) {
+            s_blTimer->pause();
+        }
+        s_blPwmHigh = true;
+        LCD_BL_ON();
+        return;
+    }
+
+    uint16_t onTicks = (uint16_t)(((uint32_t)BL_PWM_PERIOD_US * (uint32_t)pct) / 100UL);
+    if (onTicks < BL_PWM_MIN_PULSE_US) {
+        onTicks = BL_PWM_MIN_PULSE_US;
+    }
+    if (onTicks > (uint16_t)(BL_PWM_PERIOD_US - BL_PWM_MIN_PULSE_US)) {
+        onTicks = (uint16_t)(BL_PWM_PERIOD_US - BL_PWM_MIN_PULSE_US);
+    }
+    uint16_t offTicks = (uint16_t)(BL_PWM_PERIOD_US - onTicks);
+
+    if (!s_blTimer) {
+        s_blTimer = new HardwareTimer(TIM6);
+        s_blTimer->pause();
+        uint32_t clkHz = s_blTimer->getTimerClkFreq();
+        uint32_t psc   = (clkHz >= 1000000UL) ? (clkHz / 1000000UL) : 1UL;
+        s_blTimer->setPrescaleFactor(psc); // 1 MHz -> 1 tick = 1 us
+        s_blTimer->setInterruptPriority(14, 0); // 低优先级，不干扰 TIM5 红外与串口
+        s_blTimer->attachInterrupt(onBacklightTimer);
+        TIM6->CR1 &= ~TIM_CR1_ARPE; // 立即生效 ARR，便于双沿动态重装
+    }
+
+    s_blTimer->pause();
+    s_blOnTicks  = onTicks;
+    s_blOffTicks = offTicks;
+    s_blPwmHigh  = true;
+    LCD_BL_ON();
+    TIM6->ARR = (uint16_t)(onTicks - 1U);
+    TIM6->CNT = 0;
+    TIM6->SR  = 0;
+    s_blTimer->resume();
+}
+
+uint8_t lcdGetBacklightPercent() {
+    return s_backlightPct;
+}
+
+void lcdSetBacklight(bool on) {
+    lcdSetBacklightPercent(on ? 100U : 0U);
 }
 
 bool lcdIsBacklightOn() {
-    return s_backlightOn;
+    return s_backlightPct > 0U;
 }
 
 void lcdFillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color) {
