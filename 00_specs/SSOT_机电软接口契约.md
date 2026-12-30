@@ -89,12 +89,15 @@
 | `0x09` | PC → 设备 | `CMD_MARKETS` | ✅ 已实现 | 6 标的日内金融行情（`1 + N×29 B`，`N ≤ 6`：代码/价格/涨跌幅/有效位/10 点走势） |
 | `0x0A` | PC → 设备 | `CMD_MARKETS_1Y` | ✅ 已实现 | 6 标的近 1 年年线金融行情（结构同 `0x09`，`1 + N×29 B`） |
 | `0x0B` | PC → 设备 | `CMD_GET_DIAG` | ✅ 已实现 | 按需查询设备诊断（`0..1 B` topic：`2` 返回 `0x85` 红外脉宽、`3` 返回 `0x86` 板载 RTC 诊断、其余返回 `0x84` 红外状态；仅原路回复，不接管/延长会话） |
+| `0x0C` | PC → 设备 | `CMD_ENV_SYNC` | ✅ 已实现 | 8 B 小端停等补传控制（`<BBBBHH`：`ver=1`、`op`=`0:BEGIN/1:PULL/2:ACK/3:ABORT`、`tier`=`0:HOT/1:COLD`、`flags`、`session_id`、`batch_id_or_seq`） |
 | `0x81` | 设备 → PC | `CMD_DEV_EVENT` | ✅ 已实现 | `uint8 event_type` + `uint8 mode`（媒体页按键/红外控音等，离线时停发） |
 | `0x82` | 设备 → PC | `CMD_DEV_INFO` | ✅ 已实现 | 严格 8 B：`fw_major/minor/patch/proto_ver` + `width/height`（握手回报，PC 端握手门禁必验） |
 | `0x83` | 设备 → PC | `CMD_ENV_TELEMETRY` | ✅ 已实现 | 固定 12 B 小端（`<BBHHHhH`）：`ver(1B)=1`、`status(1B)`（`bit0=PM`、`bit1=CO₂`、`bit2=温湿度`、`bit3=DEMO`）、`pm25`、`pm10`、`co2`、`temp_x10(int16)`、`humi_x10`；在线时每 5 s 上报，无效通道填 0，PC 端按有效位存 `NULL` 留缺口 |
 | `0x84` | 设备 → PC | `CMD_IR_DIAG` | ✅ 已实现 | 50 B 小端红外接收状态、计数、错误与最近帧诊断快照 |
 | `0x85` | 设备 → PC | `CMD_IR_PULSES` | ✅ 已实现 | `1 + N×2 B`（`N ≤ 96`），最近捕获的原始红外低/高电平脉宽抓包 |
 | `0x86` | 设备 → PC | `CMD_RTC_DIAG` | ✅ 已实现 | 24 B 小端板载 RTC 诊断快照（时钟源 `LSE/LSI`、`ready/synced/dtValid`、`BKP DR1/DR2`、`BDCR`、`RTC->CNT` 及解码日期时间） |
+| `0x87` | 设备 → PC | `CMD_ENV_BACKLOG` | ✅ 已实现 | 停等补传响应帧（`12 B` 头 `<BBBBHHHH`：`ver=1`、`msg_type`=`0:DATA/1:END/2:ERR`、`tier`、`flags/count`、`session_id`、`batch_id`、`end_seq`、`dropped_or_err` + `N × 18 B` 记录 `<IHHHHhHBB`，`N ≤ 11`，总负载 `≤ 210 B`） |
+| `0x88` | 设备 → PC | `CMD_MCU_STATUS` | ✅ 已实现 | 16 B 小端 STM32 单片机状态快照（`<BBBBBBHHIH`：`ver=1`、`cpu/ram/flash %`、当前页、RTC 源与校时位、热/冷缓存条数、运行时长秒） |
 
 ### 4.3 突发流控与断线契约
 - 当前 5 种打包函数切页连续推送峰值可达 **603 B**（115200 8N1 约 52 ms），远超 STM32duino 默认 64 B 串口环形缓冲（实存 63 B，约 5.5 ms 溢出）。阶段 2 须实测调整接收缓冲（建议先试 512 B）、分段刷屏、绘图前后排空及桥端分批发送。

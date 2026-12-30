@@ -221,6 +221,37 @@ void sendEnvTelemetry(Stream& port,
     sendFrame(port, CMD_ENV_TELEMETRY, seq++, payload, sizeof(payload));
 }
 
+void sendMcuStatus(Stream& port,
+                   uint8_t& seq,
+                   uint8_t cpuPct,
+                   uint8_t ramPct,
+                   uint8_t flashPct,
+                   uint8_t page,
+                   uint8_t rtcFlags,
+                   uint16_t hotCount,
+                   uint16_t coldCount,
+                   uint32_t uptimeSec) {
+    uint8_t payload[16] = {
+        1u, // ver
+        cpuPct,
+        ramPct,
+        flashPct,
+        page,
+        rtcFlags,
+        static_cast<uint8_t>(hotCount & 0xFFu),
+        static_cast<uint8_t>((hotCount >> 8) & 0xFFu),
+        static_cast<uint8_t>(coldCount & 0xFFu),
+        static_cast<uint8_t>((coldCount >> 8) & 0xFFu),
+        static_cast<uint8_t>(uptimeSec & 0xFFu),
+        static_cast<uint8_t>((uptimeSec >> 8) & 0xFFu),
+        static_cast<uint8_t>((uptimeSec >> 16) & 0xFFu),
+        static_cast<uint8_t>((uptimeSec >> 24) & 0xFFu),
+        0u,
+        0u,
+    };
+    sendFrame(port, CMD_MCU_STATUS, seq++, payload, sizeof(payload));
+}
+
 bool isValidPcCommandFrame(const Frame& f) {
     if (f.ver != PROTO_VER || f.len > MAX_PAYLOAD) {
         return false;
@@ -264,6 +295,8 @@ bool isValidPcCommandFrame(const Frame& f) {
         }
         case CMD_GET_DIAG:
             return (f.len <= 1);
+        case CMD_ENV_SYNC:
+            return (f.len == 8);
         default:
             return false;
     }

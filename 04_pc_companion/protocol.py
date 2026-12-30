@@ -29,13 +29,16 @@ class Cmd(IntEnum):
     WEATHER = 0x08       # PC -> 设备（日期/星期/实时天气/温湿度/风速/城市）
     MARKETS = 0x09       # PC -> 设备（6 标的日内金融行情：代码/价格/涨跌幅/10点走势）
     MARKETS_1Y = 0x0A    # PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
-    GET_DIAG = 0x0B      # PC -> 设备（按需查询当前设备/红外诊断快照）
+    GET_DIAG = 0x0B      # PC -> 设备（按需查询当前设备/红外/RTC 诊断快照）
+    ENV_SYNC = 0x0C      # PC -> 设备（8B 停等离线环境补传控制：BEGIN/PULL/ACK/ABORT）
     DEV_EVENT = 0x81     # 设备 -> PC
     DEV_INFO = 0x82      # 设备 -> PC
     ENV_TELEMETRY = 0x83 # 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
     IR_DIAG = 0x84       # 设备 -> PC（红外接收状态与原始脉冲诊断）
     IR_PULSES = 0x85     # 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
     RTC_DIAG = 0x86      # 设备 -> PC（板载 LSE/LSI RTC 寄存器与走时诊断快照，24B）
+    ENV_BACKLOG = 0x87   # 设备 -> PC（停等补传响应帧：12B 头 + N*18B 记录，N <= 11）
+    MCU_STATUS = 0x88    # 设备 -> PC（16B STM32 单片机运行状态快照）
 
 
 class DevEventType(IntEnum):
@@ -69,6 +72,70 @@ ENV_STATUS_PM_VALID = 0x01
 ENV_STATUS_CO2_VALID = 0x02
 ENV_STATUS_TRH_VALID = 0x04
 ENV_STATUS_DEMO = 0x08
+
+
+ENV_SYNC_VER = 1
+ENV_BACKLOG_RECORD_SIZE = 18
+ENV_BACKLOG_HDR_SIZE = 12
+ENV_BACKLOG_MAX_RECORDS = 11
+ENV_BACKLOG_COLD_BUCKET_SEC = 60
+
+ENV_REC_FLAG_TS_VALID = 0x01
+ENV_REC_FLAG_IS_AGG = 0x02
+
+ENV_BFLAG_HAS_MORE = 0x10
+ENV_BFLAG_OVERWRITTEN = 0x20
+
+
+class EnvSyncTier(IntEnum):
+    HOT = 0
+    COLD = 1
+
+
+class EnvSyncOp(IntEnum):
+    BEGIN = 0
+    PULL = 1
+    ACK = 2
+    ABORT = 3
+
+
+class EnvBacklogMsgType(IntEnum):
+    DATA = 0
+    END = 1
+    ERR = 2
+
+
+@dataclass
+class EnvBacklogRecord:
+    ts2000: int
+    seq: int
+    pm25: Optional[int]
+    pm10: Optional[int]
+    co2_ppm: Optional[int]
+    temp_c: Optional[float]
+    humi_rh: Optional[float]
+    status: int
+    rec_flags: int
+    pm_valid: bool
+    co2_valid: bool
+    trh_valid: bool
+    is_demo: bool
+    ts_valid: bool
+    is_agg: bool
+
+
+@dataclass
+class EnvBacklogResponse:
+    ver: int
+    msg_type: int
+    tier: int
+    has_more: bool
+    overwritten: bool
+    session_id: int
+    batch_id: int
+    end_seq: int
+    aux: int  # dropped_count (DATA/END) or err_code (ERR)
+    records: List[EnvBacklogRecord]
 
 
 @dataclass
@@ -133,6 +200,40 @@ RTC_SOURCE_NAMES = {
     1: "LSE",
     2: "LSI",
 }
+
+
+STM32_PAGE_NAMES = {
+    0: "P1 赛博鱼缸",
+    1: "P2 PC 监控",
+    2: "P3 媒体控音",
+    3: "P4 时钟天气",
+    4: "P5 全球行情",
+    5: "P6 室内空气",
+    6: "P7 红外/坦克",
+    7: "P8 俄罗斯方块",
+}
+
+
+@dataclass
+class McuStatus:
+    ver: int
+    cpu_pct: int
+    ram_pct: int
+    flash_pct: int
+    page: int
+    rtc_source: int
+    rtc_synced: bool
+    hot_count: int
+    cold_count: int
+    uptime_s: int
+
+    @property
+    def page_name(self) -> str:
+        return STM32_PAGE_NAMES.get(self.page, f"P{self.page + 1}")
+
+    @property
+    def rtc_source_name(self) -> str:
+        return RTC_SOURCE_NAMES.get(self.rtc_source, f"SRC({self.rtc_source})")
 
 
 @dataclass
@@ -448,8 +549,165 @@ def parse_env_telemetry(payload: bytes) -> Optional[EnvTelemetry]:
 
 
 def build_get_diag(seq: int, topic: int = 0) -> bytes:
-    """请求设备上报诊断快照（topic=0 默认返回 IR_DIAG = 0x84）。"""
+    """请求设备上报诊断快照（topic=0 默认返回 IR_DIAG = 0x84，2=IR_PULSES，3=RTC_DIAG）。"""
     return encode_frame(Cmd.GET_DIAG, seq, bytes([int(topic) & 0xFF]))
+
+
+def build_env_sync(
+    seq: int,
+    op: int,
+    tier: int,
+    session_id: int,
+    batch_id: int = 0,
+    ver: int = ENV_SYNC_VER,
+) -> bytes:
+    """打包 CMD_ENV_SYNC (0x0C) 8B 停等补传控制帧（<BBBBHH）。"""
+    payload = struct.pack(
+        "<BBBBHH",
+        int(ver) & 0xFF,
+        int(op) & 0xFF,
+        int(tier) & 0xFF,
+        0,
+        int(session_id) & 0xFFFF,
+        int(batch_id) & 0xFFFF,
+    )
+    return encode_frame(Cmd.ENV_SYNC, seq, payload)
+
+
+def encode_env_backlog_record(
+    ts2000: int,
+    seq: int,
+    pm25: int,
+    pm10: int,
+    co2_ppm: int,
+    temp_x10: int,
+    humi_x10: int,
+    status: int,
+    rec_flags: int,
+) -> bytes:
+    """编码单条 18B 离线环境记录（Little-Endian: <IHHHHhHBB）。"""
+    return struct.pack(
+        "<IHHHHhHBB",
+        int(ts2000) & 0xFFFFFFFF,
+        int(seq) & 0xFFFF,
+        int(pm25) & 0xFFFF,
+        int(pm10) & 0xFFFF,
+        int(co2_ppm) & 0xFFFF,
+        max(-32768, min(32767, int(temp_x10))),
+        int(humi_x10) & 0xFFFF,
+        int(status) & 0xFF,
+        int(rec_flags) & 0xFF,
+    )
+
+
+def parse_env_backlog(payload: bytes) -> Optional[EnvBacklogResponse]:
+    """严格解析 CMD_ENV_BACKLOG (0x87) 12B 头 + N*18B 记录（N <= 11）。"""
+    if len(payload) < ENV_BACKLOG_HDR_SIZE:
+        return None
+    ver, msg_type, tier, cnt_flags, session_id, batch_id, end_seq, aux = struct.unpack_from(
+        "<BBBBHHHH", payload, 0
+    )
+    if ver != ENV_SYNC_VER:
+        return None
+    if msg_type not in (EnvBacklogMsgType.DATA, EnvBacklogMsgType.END, EnvBacklogMsgType.ERR):
+        return None
+    if tier not in (EnvSyncTier.HOT, EnvSyncTier.COLD):
+        return None
+    if (cnt_flags & 0xC0) != 0:
+        return None  # 保留位必须为 0
+
+    count = cnt_flags & 0x0F
+    has_more = bool(cnt_flags & ENV_BFLAG_HAS_MORE)
+    overwritten = bool(cnt_flags & ENV_BFLAG_OVERWRITTEN)
+
+    if count > ENV_BACKLOG_MAX_RECORDS:
+        return None
+    if msg_type == EnvBacklogMsgType.DATA and count == 0:
+        return None
+    if msg_type != EnvBacklogMsgType.DATA and count != 0:
+        return None
+
+    expected_len = ENV_BACKLOG_HDR_SIZE + count * ENV_BACKLOG_RECORD_SIZE
+    if len(payload) != expected_len:
+        return None
+
+    records: List[EnvBacklogRecord] = []
+    for i in range(count):
+        off = ENV_BACKLOG_HDR_SIZE + i * ENV_BACKLOG_RECORD_SIZE
+        ts2000, rseq, pm25, pm10, co2, temp_x10, humi_x10, status, rec_flags = struct.unpack_from(
+            "<IHHHHhHBB", payload, off
+        )
+        if (rec_flags & 0xFC) != 0:
+            return None  # 记录保留位必须为 0
+        is_agg = bool(rec_flags & ENV_REC_FLAG_IS_AGG)
+        # 校验层与聚合标志一致性：HOT=非聚合，COLD=聚合
+        if (tier == EnvSyncTier.HOT and is_agg) or (tier == EnvSyncTier.COLD and not is_agg):
+            return None
+
+        pm_valid = bool(status & ENV_STATUS_PM_VALID)
+        co2_valid = bool(status & ENV_STATUS_CO2_VALID)
+        trh_valid = bool(status & ENV_STATUS_TRH_VALID)
+        is_demo = bool(status & ENV_STATUS_DEMO)
+        ts_valid = bool(rec_flags & ENV_REC_FLAG_TS_VALID)
+
+        records.append(
+            EnvBacklogRecord(
+                ts2000=ts2000,
+                seq=rseq,
+                pm25=pm25 if pm_valid else None,
+                pm10=pm10 if pm_valid else None,
+                co2_ppm=co2 if co2_valid else None,
+                temp_c=round(temp_x10 / 10.0, 1) if trh_valid else None,
+                humi_rh=round(humi_x10 / 10.0, 1) if trh_valid else None,
+                status=status,
+                rec_flags=rec_flags,
+                pm_valid=pm_valid,
+                co2_valid=co2_valid,
+                trh_valid=trh_valid,
+                is_demo=is_demo,
+                ts_valid=ts_valid,
+                is_agg=is_agg,
+            )
+        )
+
+    if msg_type == EnvBacklogMsgType.DATA and records[-1].seq != end_seq:
+        return None
+
+    return EnvBacklogResponse(
+        ver=ver,
+        msg_type=msg_type,
+        tier=tier,
+        has_more=has_more,
+        overwritten=overwritten,
+        session_id=session_id,
+        batch_id=batch_id,
+        end_seq=end_seq,
+        aux=aux,
+        records=records,
+    )
+
+
+def parse_mcu_status(payload: bytes) -> Optional[McuStatus]:
+    """解析 CMD_MCU_STATUS (0x88) 16B 小端 STM32 单片机运行状态快照。"""
+    if len(payload) < 16:
+        return None
+    ver, cpu_pct, ram_pct, flash_pct, page, rtc_flags, hot_cnt, cold_cnt, uptime_s, _resv = struct.unpack(
+        "<BBBBBBHHIH", payload[:16]
+    )
+    if ver != 1:
+        return None
+    return McuStatus(
+        ver=ver,
+        cpu_pct=cpu_pct,
+        ram_pct=ram_pct,
+        flash_pct=flash_pct,
+        page=page,
+        rtc_source=rtc_flags & 0x7F,
+        rtc_synced=bool(rtc_flags & 0x80),
+        hot_count=hot_cnt,
+        cold_count=cold_cnt,
+        uptime_s=uptime_s,
+    )
 
 
 def parse_rtc_diag(payload: bytes) -> Optional[RtcDiag]:

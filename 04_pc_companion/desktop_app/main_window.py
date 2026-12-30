@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
 )
 
 from app_config import AppConfig
-from companion_engine import ConnectionSnapshot, PcStatusSnapshot
+from backfill_client import BackfillSummary
+from companion_engine import ConnectionSnapshot
 from desktop_app.env_chart import (
     COLOR_BG,
     COLOR_BORDER,
@@ -37,7 +38,7 @@ from desktop_app.env_chart import (
 )
 from desktop_app.settings_dialog import SettingsDialog
 from env_store import EnvStore
-from protocol import EnvTelemetry
+from protocol import EnvTelemetry, McuStatus
 
 
 def _co2_level(co2_ppm: Optional[int]) -> tuple[str, str]:
@@ -52,10 +53,14 @@ def _co2_level(co2_ppm: Optional[int]) -> tuple[str, str]:
     return "过高 · 请立即通风", "#EF4444"
 
 
-def _fmt_bps(bps: int) -> str:
-    if bps >= 1024 * 1024:
-        return f"{bps / (1024 * 1024):.1f} MB/s"
-    return f"{bps / 1024:.0f} KB/s"
+def _fmt_uptime(seconds: int) -> str:
+    s = max(0, int(seconds))
+    days, rem = divmod(s, 86400)
+    hrs, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
 class KpiCard(QFrame):
@@ -189,31 +194,41 @@ class MainWindow(QMainWindow):
         self._card_temp = KpiCard("室内温度", COLOR_TEMP, "°C")
         self._card_humi = KpiCard("相对湿度", COLOR_HUMI, "%RH")
 
-        # PC 推送摘要卡片
-        self._pc_card = QFrame()
-        self._pc_card.setStyleSheet(
+        # STM32 单片机状态卡片
+        self._mcu_card = QFrame()
+        self._mcu_card.setStyleSheet(
             f"QFrame {{ background: {COLOR_PANEL}; border: 1px solid {COLOR_BORDER}; border-radius: 10px; }}"
         )
-        pc_lay = QVBoxLayout(self._pc_card)
-        pc_lay.setContentsMargins(14, 10, 14, 10)
-        pc_lay.setSpacing(4)
-        lbl_pc_t = QLabel("PC 实时推送 & 反向控音")
-        lbl_pc_t.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px; border: none;")
-        pc_lay.addWidget(lbl_pc_t)
-        self._lbl_pc_sys = QLabel("CPU --%  |  RAM --%  |  VOL --%")
-        self._lbl_pc_sys.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 13px; font-weight: 600; border: none;")
-        pc_lay.addWidget(self._lbl_pc_sys)
-        self._lbl_pc_media = QLabel("媒体：Idle")
-        self._lbl_pc_media.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
-        pc_lay.addWidget(self._lbl_pc_media)
-        self._lbl_pc_weather = QLabel("天气/行情：后台同步中")
-        self._lbl_pc_weather.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
-        pc_lay.addWidget(self._lbl_pc_weather)
+        mcu_lay = QVBoxLayout(self._mcu_card)
+        mcu_lay.setContentsMargins(14, 10, 14, 10)
+        mcu_lay.setSpacing(4)
+        mcu_top = QHBoxLayout()
+        lbl_mcu_t = QLabel("MiniSTM32 单片机状态")
+        lbl_mcu_t.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px; border: none;")
+        mcu_top.addWidget(lbl_mcu_t)
+        mcu_top.addStretch(1)
+        self._lbl_mcu_rtc_badge = QLabel("RTC --")
+        self._lbl_mcu_rtc_badge.setStyleSheet(
+            "color: #CBD5E1; background: #334155; font-size: 11px; "
+            "padding: 1px 8px; border-radius: 8px; border: none; font-weight: 600;"
+        )
+        mcu_top.addWidget(self._lbl_mcu_rtc_badge)
+        mcu_lay.addLayout(mcu_top)
+
+        self._lbl_mcu_res = QLabel("CPU --%  |  RAM --%  |  Flash --%")
+        self._lbl_mcu_res.setStyleSheet(f"color: #A78BFA; font-size: 13px; font-weight: 700; border: none;")
+        mcu_lay.addWidget(self._lbl_mcu_res)
+        self._lbl_mcu_page = QLabel("页面：--  |  运行：--")
+        self._lbl_mcu_page.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 11px; border: none;")
+        mcu_lay.addWidget(self._lbl_mcu_page)
+        self._lbl_mcu_buf = QLabel("离线缓存：热 -- / 冷 --")
+        self._lbl_mcu_buf.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
+        mcu_lay.addWidget(self._lbl_mcu_buf)
 
         kpi_row.addWidget(self._card_co2, 1)
         kpi_row.addWidget(self._card_temp, 1)
         kpi_row.addWidget(self._card_humi, 1)
-        kpi_row.addWidget(self._pc_card, 1)
+        kpi_row.addWidget(self._mcu_card, 1)
         root.addLayout(kpi_row)
 
         # 3. 24 小时同图趋势图
@@ -315,14 +330,43 @@ class MainWindow(QMainWindow):
         if self.isVisible():
             self.refresh_chart()
 
-    def on_pc_status_updated(self, st: PcStatusSnapshot) -> None:
-        mute_tag = " (静音)" if st.muted else ""
-        self._lbl_pc_sys.setText(
-            f"CPU {st.cpu_pct}%  |  RAM {st.ram_pct}%  |  VOL {st.vol_pct}%{mute_tag}"
+    def on_mcu_status_updated(self, st: McuStatus) -> None:
+        self._lbl_mcu_res.setText(
+            f"CPU {st.cpu_pct}%  |  RAM {st.ram_pct}%  |  Flash {st.flash_pct}%"
         )
-        media = st.media_title if len(st.media_title) <= 26 else st.media_title[:25] + "…"
-        self._lbl_pc_media.setText(f"媒体：{media}  |  DN {_fmt_bps(st.rx_bps)}")
-        self._lbl_pc_weather.setText(f"天气：{st.weather_summary}")
+        self._lbl_mcu_page.setText(
+            f"页面：{st.page_name}  |  运行：{_fmt_uptime(st.uptime_s)}"
+        )
+        self._lbl_mcu_buf.setText(
+            f"离线缓存：热 {st.hot_count}/180  |  冷 {st.cold_count}/600"
+        )
+        if st.rtc_synced:
+            badge_txt = f"{st.rtc_source_name} 已校时"
+            badge_bg = "#0F766E"
+        else:
+            badge_txt = f"{st.rtc_source_name} 未校时"
+            badge_bg = "#B45309"
+        self._lbl_mcu_rtc_badge.setText(badge_txt)
+        self._lbl_mcu_rtc_badge.setStyleSheet(
+            f"color: #FFFFFF; background: {badge_bg}; font-size: 11px; "
+            f"padding: 1px 8px; border-radius: 8px; border: none; font-weight: 600;"
+        )
+
+    def on_backfill_completed(self, summary: BackfillSummary) -> None:
+        """补传完成后仅刷新当前所选区间折线图与状态提示，绝不以历史值覆盖实时 KPI 卡片。"""
+        if self.isVisible():
+            self.refresh_chart()
+        total = self._store.count_samples()
+        if summary.ok:
+            if summary.inserted > 0:
+                extra = f"（重复 {summary.duplicates}，覆盖批次 {summary.overwritten_batches}）" if (summary.duplicates or summary.overwritten_batches) else ""
+                self._lbl_footer.setText(
+                    f"已补传断联期间 +{summary.inserted} 条历史记录{extra}   |   累计：{total:,} 条"
+                )
+        else:
+            self._lbl_footer.setText(
+                f"断联补传未完成：{summary.error}（已入库 +{summary.inserted}）   |   累计：{total:,} 条"
+            )
 
     def _refresh_if_visible(self) -> None:
         if self.isVisible():

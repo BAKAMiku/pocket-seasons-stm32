@@ -183,6 +183,13 @@ bool rtcClockIsSynced() {
     return s_ready && s_synced;
 }
 
+uint32_t rtcClockGetCounter() {
+    if (!s_ready || !s_synced) {
+        return 0UL;
+    }
+    return rtcReadCounter();
+}
+
 bool rtcClockGet(RtcDateTime& outDt) {
     outDt.valid   = false;
     outDt.year    = 2000;
