@@ -399,6 +399,13 @@ void envUiToggleDiagMode() {
     s_forceRedraw = true;
 }
 
+void envUiSetDiagMode(bool enable) {
+    if (s_diagMode != enable) {
+        s_diagMode    = enable;
+        s_forceRedraw = true;
+    }
+}
+
 bool envUiHandleTouch(uint16_t x, uint16_t y) {
     // 点击底部折线图区域：切换 1H / 8H 统计图
     if (y >= 158 && y <= 221 && x >= 4 && x <= 315) {
