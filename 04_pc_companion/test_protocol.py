@@ -24,6 +24,7 @@ from protocol import (
     parse_dev_event,
     parse_dev_info,
     parse_env_telemetry,
+    parse_rtc_diag,
 )
 
 
@@ -142,6 +143,27 @@ class TestSSOTProtocol(unittest.TestCase):
 
         self.assertIsNone(parse_env_telemetry(b"\x02" + f2.payload[1:]))
         self.assertIsNone(parse_env_telemetry(f2.payload[:-1]))
+
+    def test_rtc_diag_parse(self) -> None:
+        import struct
+
+        payload = struct.pack(
+            "<BBBBHHIIHBBBBBB",
+            1, 1, 1, 1,
+            0xA55A, 0x5AA5, 0x00008103, 820415900,
+            2026, 12, 30, 2, 13, 18, 20,
+        )
+        raw = encode_frame(Cmd.RTC_DIAG, 7, payload)
+        parser = FrameParser()
+        frames = parser.feed(raw)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].cmd, Cmd.RTC_DIAG)
+        diag = parse_rtc_diag(frames[0].payload)
+        assert diag is not None
+        self.assertEqual(diag.source_name, "LSE")
+        self.assertTrue(diag.ready and diag.synced and diag.dt_valid)
+        self.assertEqual((diag.dr1, diag.dr2), (0xA55A, 0x5AA5))
+        self.assertEqual((diag.year, diag.month, diag.day, diag.hour, diag.minute, diag.second), (2026, 12, 30, 13, 18, 20))
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ class Cmd(IntEnum):
     ENV_TELEMETRY = 0x83 # 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
     IR_DIAG = 0x84       # 设备 -> PC（红外接收状态与原始脉冲诊断）
     IR_PULSES = 0x85     # 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
+    RTC_DIAG = 0x86      # 设备 -> PC（板载 LSE/LSI RTC 寄存器与走时诊断快照，24B）
 
 
 class DevEventType(IntEnum):
@@ -125,6 +126,36 @@ IR_KEY_NAMES = {
     21: "BACK",
     22: "UNKNOWN",
 }
+
+
+RTC_SOURCE_NAMES = {
+    0: "NONE",
+    1: "LSE",
+    2: "LSI",
+}
+
+
+@dataclass
+class RtcDiag:
+    source: int
+    ready: bool
+    synced: bool
+    dt_valid: bool
+    dr1: int
+    dr2: int
+    bdcr: int
+    counter: int
+    year: int
+    month: int
+    day: int
+    weekday: int
+    hour: int
+    minute: int
+    second: int
+
+    @property
+    def source_name(self) -> str:
+        return RTC_SOURCE_NAMES.get(self.source, f"SRC({self.source})")
 
 
 @dataclass
@@ -419,6 +450,46 @@ def parse_env_telemetry(payload: bytes) -> Optional[EnvTelemetry]:
 def build_get_diag(seq: int, topic: int = 0) -> bytes:
     """请求设备上报诊断快照（topic=0 默认返回 IR_DIAG = 0x84）。"""
     return encode_frame(Cmd.GET_DIAG, seq, bytes([int(topic) & 0xFF]))
+
+
+def parse_rtc_diag(payload: bytes) -> Optional[RtcDiag]:
+    """解析 CMD_RTC_DIAG (0x86) 24B 小端板载 RTC 诊断快照。"""
+    if len(payload) < 24:
+        return None
+    (
+        source,
+        ready,
+        synced,
+        dt_valid,
+        dr1,
+        dr2,
+        bdcr,
+        counter,
+        year,
+        month,
+        day,
+        weekday,
+        hour,
+        minute,
+        second,
+    ) = struct.unpack("<BBBBHHIIHBBBBBB", payload[:24])
+    return RtcDiag(
+        source=source,
+        ready=bool(ready),
+        synced=bool(synced),
+        dt_valid=bool(dt_valid),
+        dr1=dr1,
+        dr2=dr2,
+        bdcr=bdcr,
+        counter=counter,
+        year=year,
+        month=month,
+        day=day,
+        weekday=weekday,
+        hour=hour,
+        minute=minute,
+        second=second,
+    )
 
 
 def parse_ir_pulses(payload: bytes) -> List[tuple[bool, int]]:

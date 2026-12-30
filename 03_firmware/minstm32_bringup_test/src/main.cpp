@@ -18,6 +18,7 @@
 #include "ir_receiver.h"
 #include "lcd_driver.h"
 #include "protocol_cdc.h"
+#include "rtc_clock.h"
 #include "scd40_driver.h"
 #include "touch_xpt2046.h"
 #include "ui_aquarium.h"
@@ -34,7 +35,7 @@
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
 constexpr uint8_t FW_MINOR = 9;
-constexpr uint8_t FW_PATCH = 4; // + 0x83 CMD_ENV_TELEMETRY 5s periodic uplink
+constexpr uint8_t FW_PATCH = 5; // + LSE RTC offline clock & CMD_RTC_DIAG (0x86)
 
 constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
 constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
@@ -78,6 +79,7 @@ struct AppState {
     bool        irDirty       = false;
     bool        irGameActive  = false;
     bool        uiDirtyStatic = true;
+    bool        hasPcTime     = false;
 };
 
 static AppState g_app;
@@ -158,6 +160,49 @@ static void copyField(char* dst, size_t dstCap, const uint8_t* src, uint16_t& of
 }
 
 // ===================== 3. 协议帧处理 =====================
+static void sendRtcDiag(Stream& port) {
+    RtcDiag d = {};
+    rtcClockGetDiag(d);
+    uint8_t buf[24];
+    buf[0] = d.source;
+    buf[1] = d.ready;
+    buf[2] = d.synced;
+    buf[3] = d.dtValid;
+    wrU16LE(&buf[4], d.dr1);
+    wrU16LE(&buf[6], d.dr2);
+    wrU32LE(&buf[8], d.bdcr);
+    wrU32LE(&buf[12], d.counter);
+    wrU16LE(&buf[16], d.year);
+    buf[18] = d.month;
+    buf[19] = d.day;
+    buf[20] = d.weekday;
+    buf[21] = d.hour;
+    buf[22] = d.minute;
+    buf[23] = d.second;
+    ps_proto::sendFrame(port, ps_proto::CMD_RTC_DIAG, g_txSeq++, buf, sizeof(buf));
+}
+
+static void getDisplayClock(uint8_t& outH, uint8_t& outM, uint8_t& outS, RtcDateTime* outRtc = nullptr) {
+    RtcDateTime rt = {};
+    bool hasRtc = rtcClockGet(rt);
+    if (outRtc != nullptr) {
+        *outRtc = rt;
+    }
+    if (g_app.online && g_app.hasPcTime) {
+        outH = g_app.stats.hour;
+        outM = g_app.stats.minute;
+        outS = g_app.stats.second;
+    } else if (hasRtc) {
+        outH = rt.hour;
+        outM = rt.minute;
+        outS = rt.second;
+    } else {
+        outH = g_app.stats.hour;
+        outM = g_app.stats.minute;
+        outS = g_app.stats.second;
+    }
+}
+
 static void sendIrPulses(Stream& port) {
     uint16_t pulses[96];
     uint8_t cnt = irReceiverCopyPulses(pulses, 96);
@@ -204,6 +249,8 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
     if (dec.action == ps_proto::FrameAction::DIAG_ONLY) {
         if (f.len >= 1 && f.payload[0] == 2) {
             sendIrPulses(srcPort);
+        } else if (f.len >= 1 && f.payload[0] == 3) {
+            sendRtcDiag(srcPort);
         } else {
             sendIrDiag(srcPort);
         }
@@ -238,8 +285,13 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
                 g_app.stats.minute     = f.payload[21];
                 g_app.stats.second     = f.payload[22];
                 g_app.stats.flags      = f.payload[23];
+                g_app.hasPcTime        = true;
                 g_app.statsDirty       = true;
                 sysmonRecordCpuSample(g_app.stats.cpuPct, now);
+                if (g_app.weather.dateValid) {
+                    rtcClockSync(g_app.weather.year, g_app.weather.month, g_app.weather.day,
+                                 g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+                }
 
                 // 同步时钟到页面 2 / 4 / 5
                 g_app.media.hour   = g_app.stats.hour;
@@ -324,6 +376,10 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_pr
                 copyField(g_app.weather.city, sizeof(g_app.weather.city), f.payload, off, f.len, cityLen);
                 copyField(g_app.weather.cond, sizeof(g_app.weather.cond), f.payload, off, f.len, condLen);
                 g_app.weatherDirty = true;
+                if (g_app.weather.dateValid && g_app.hasPcTime) {
+                    rtcClockSync(g_app.weather.year, g_app.weather.month, g_app.weather.day,
+                                 g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+                }
             }
             break;
 
@@ -595,6 +651,7 @@ void setup() {
     Serial1.begin(115200);
 
     (void)lcdInit();
+    rtcClockInit();
     touchInit();
     sysmonInit();
     mediaUiInit();
@@ -975,7 +1032,9 @@ void loop() {
         }
         if (now - lastAqFrameMs >= 40UL) { // 25 FPS 丝滑游动动画
             lastAqFrameMs = now;
-            aquariumTick(now, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+            uint8_t showH, showM, showS;
+            getDisplayClock(showH, showM, showS);
+            aquariumTick(now, g_app.online, showH, showM, showS);
             didWork = true;
         }
     } else if (g_app.page == PAGE_CLOCK) {
@@ -989,9 +1048,13 @@ void loop() {
             lastClockAnimMs = 0;
             didWork = true;
         }
-        if (g_app.weatherDirty || (now - lastClockAnimMs >= 280UL)) {
+        if (g_app.weatherDirty || (now - lastClockAnimMs >= 250UL)) {
             lastClockAnimMs = now;
-            clockWeatherUpdate(g_app.weather, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second, now);
+            RtcDateTime rt = {};
+            uint8_t showH, showM, showS;
+            getDisplayClock(showH, showM, showS, &rt);
+            clockWeatherUpdate(g_app.weather, g_app.online, showH, showM, showS, now,
+                               rt.valid, rt.year, rt.month, rt.day, rt.weekday);
             g_app.weatherDirty = false;
             didWork = true;
         }
@@ -1005,7 +1068,9 @@ void loop() {
             didWork = true;
         }
         if (g_app.marketsDirty) {
-            marketsUpdate(g_app.markets, g_app.markets1y, g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second);
+            uint8_t showH, showM, showS;
+            getDisplayClock(showH, showM, showS);
+            marketsUpdate(g_app.markets, g_app.markets1y, g_app.online, showH, showM, showS);
             g_app.marketsDirty = false;
             didWork = true;
         }
@@ -1021,7 +1086,9 @@ void loop() {
         }
         if (g_app.envDirty || (now - lastEnvUiTickMs >= 1000UL)) {
             lastEnvUiTickMs = now;
-            envUiUpdate(g_scd40.core(), g_app.online, g_app.stats.hour, g_app.stats.minute, g_app.stats.second, now);
+            uint8_t showH, showM, showS;
+            getDisplayClock(showH, showM, showS);
+            envUiUpdate(g_scd40.core(), g_app.online, showH, showM, showS, now);
             g_app.envDirty = false;
             didWork = true;
         }
