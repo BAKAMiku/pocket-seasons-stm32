@@ -30,6 +30,7 @@ enum Cmd : uint8_t {
     CMD_ENV_TELEMETRY = 0x83, // 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
     CMD_IR_DIAG       = 0x84, // 设备 -> PC（红外接收状态与原始脉冲诊断）
     CMD_IR_PULSES     = 0x85, // 设备 -> PC（最近捕获的原始脉冲波形抓包，最多 96 点）
+    CMD_RTC_DIAG      = 0x86, // 设备 -> PC（板载 LSE/LSI RTC 寄存器与走时诊断快照，24B）
 };
 
 // 设备上报事件类型（SSOT §7.2）

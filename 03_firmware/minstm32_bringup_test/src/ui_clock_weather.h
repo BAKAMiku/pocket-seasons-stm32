@@ -23,4 +23,5 @@ struct WeatherInfo {
 void clockWeatherInit();
 void clockWeatherCycleSeason();
 void clockWeatherDrawStatic(bool online);
-void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nowMs);
+void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nowMs,
+                        bool rtcValid = false, uint16_t rtcYear = 0, uint8_t rtcMonth = 0, uint8_t rtcDay = 0, uint8_t rtcWeekday = 0);

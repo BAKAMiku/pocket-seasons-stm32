@@ -53,7 +53,7 @@ static const char* WEEK_NAMES[7] = { "MON", "TUE", "WED", "THU", "FRI", "SAT", "
 
 static uint8_t  s_seasonIdx      = 3; // 默认冬季，收到月份后自动初始化一次
 static bool     s_seasonAutoSet  = false;
-static bool     s_lastOnline     = false;
+static uint8_t  s_lastBadgeMode  = 255; // 0=WAIT, 1=RTC, 2=LIVE
 static uint8_t  s_lastHour       = 255;
 static uint8_t  s_lastMin        = 255;
 static uint8_t  s_lastSec        = 255;
@@ -62,17 +62,21 @@ static uint32_t s_lastWeatherSig = 0xFFFFFFFFUL;
 static uint32_t s_lastAnimMs     = 0;
 static uint8_t  s_animFrame      = 0;
 
-static void drawStatusBadge(bool online) {
-    if (online) {
+static void drawStatusBadgeMode(uint8_t mode) {
+    if (mode == 2) {
         lcdFillRect(248, 5, 64, 14, 0x0320);
         lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
         lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
+    } else if (mode == 1) {
+        lcdFillRect(248, 5, 64, 14, 0x0214);
+        lcdDrawRect(248, 5, 64, 14, COLOR_CYAN);
+        lcdDrawText(256, 8, "* RTC ", COLOR_CYAN, 0x0214, 1, 7);
     } else {
         lcdFillRect(248, 5, 64, 14, 0x4100);
         lcdDrawRect(248, 5, 64, 14, COL_AMBER);
         lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
     }
-    s_lastOnline = online;
+    s_lastBadgeMode = mode;
 }
 
 // 粗体矢量感 7 段大数字（宽 28px，高 60px，笔画 6px），专为复古翻页牌设计
@@ -228,7 +232,7 @@ static void drawWeatherIconAnim(uint8_t code, uint8_t frame) {
 void clockWeatherInit() {
     s_seasonIdx = 3;
     s_seasonAutoSet = false;
-    s_lastOnline = false;
+    s_lastBadgeMode = 255;
     s_lastHour = 255;
     s_lastMin = 255;
     s_lastSec = 255;
@@ -296,7 +300,7 @@ void clockWeatherDrawStatic(bool online) {
     lcdDrawHLine(0, 24, LCD_W, th.accent);
     lcdDrawText(8, 8, "POCKET SEASONS", COLOR_WHITE, COL_HEADER, 1, 14);
     lcdDrawText(152, 8, th.tag, th.accent, COL_HEADER, 1, 8);
-    drawStatusBadge(online);
+    drawStatusBadgeMode(online ? 2 : 0);
 
     // 左区卡片：复古翻页时钟 (x=8, y=28, w=187, h=192)
     lcdFillRect(8, 28, 187, 192, COL_CARD);
@@ -337,12 +341,15 @@ void clockWeatherDrawStatic(bool online) {
     s_lastWeatherSig = 0xFFFFFFFFUL;
 }
 
-void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nowMs) {
+void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nowMs,
+                        bool rtcValid, uint16_t rtcYear, uint8_t rtcMonth, uint8_t rtcDay, uint8_t rtcWeekday) {
+    uint8_t curMonth = (w.dateValid && w.month >= 1 && w.month <= 12) ? w.month
+                     : ((rtcValid && rtcMonth >= 1 && rtcMonth <= 12) ? rtcMonth : 0);
     // 首次收到有效月份时，自动匹配当前季节（3-5春, 6-8夏, 9-11秋, 12-2冬）
-    if (!s_seasonAutoSet && w.dateValid && w.month >= 1 && w.month <= 12) {
-        if (w.month >= 3 && w.month <= 5) s_seasonIdx = 0;
-        else if (w.month >= 6 && w.month <= 8) s_seasonIdx = 1;
-        else if (w.month >= 9 && w.month <= 11) s_seasonIdx = 2;
+    if (!s_seasonAutoSet && curMonth >= 1 && curMonth <= 12) {
+        if (curMonth >= 3 && curMonth <= 5) s_seasonIdx = 0;
+        else if (curMonth >= 6 && curMonth <= 8) s_seasonIdx = 1;
+        else if (curMonth >= 9 && curMonth <= 11) s_seasonIdx = 2;
         else s_seasonIdx = 3;
         s_seasonAutoSet = true;
         clockWeatherDrawStatic(online);
@@ -351,8 +358,9 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
     const SeasonTheme& th = SEASONS[s_seasonIdx];
     char buf[32];
 
-    if (online != s_lastOnline) {
-        drawStatusBadge(online);
+    uint8_t badgeMode = online ? 2 : (rtcValid ? 1 : 0);
+    if (badgeMode != s_lastBadgeMode) {
+        drawStatusBadgeMode(badgeMode);
     }
 
     // 1. 翻页时钟刷新（仅在小时/分钟/秒实际变化时局部重绘，零闪烁）
@@ -369,13 +377,19 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
         drawColon((second % 2) == 0, th.accent);
     }
 
-    // 2. 日期与星期（独立于天气有效位，无天气时照常显示日期）
-    if (w.dateValid) {
-        uint16_t dh = (uint16_t)((w.year & 0x3F) << 10) | ((uint16_t)w.month << 5) | w.day;
+    // 2. 日期与星期（优先在线日期，离线时使用板载 RTC 日期）
+    bool useOnlineDate = (w.dateValid && w.year >= 2020);
+    bool useRtcDate    = (!useOnlineDate && rtcValid && rtcYear >= 2020);
+    if (useOnlineDate || useRtcDate) {
+        uint16_t dy = useOnlineDate ? w.year    : rtcYear;
+        uint8_t  dm = useOnlineDate ? w.month   : rtcMonth;
+        uint8_t  dd = useOnlineDate ? w.day     : rtcDay;
+        uint8_t  dw = useOnlineDate ? w.weekday : rtcWeekday;
+        uint16_t dh = (uint16_t)((dy & 0x3F) << 10) | ((uint16_t)dm << 5) | dd;
         if (dh != s_lastDateHash) {
             s_lastDateHash = dh;
-            const char* wk = WEEK_NAMES[w.weekday % 7];
-            snprintf(buf, sizeof(buf), "%04u-%02u-%02u  %s", (unsigned)w.year, (unsigned)w.month, (unsigned)w.day, wk);
+            const char* wk = WEEK_NAMES[dw % 7];
+            snprintf(buf, sizeof(buf), "%04u-%02u-%02u  %s", (unsigned)dy, (unsigned)dm, (unsigned)dd, wk);
             lcdDrawText(22, 37, buf, COLOR_WHITE, COL_CARD, 1, 18);
         }
     }

@@ -73,16 +73,16 @@
 
 ---
 
-## 4. 当前固件、Git 与 PC 伴侣端实况（分支 `main` / 协议上报 `FW v2.9.4`）
+## 4. 当前固件、Git 与 PC 伴侣端实况（分支 `main` / 协议上报 `FW v2.9.5`）
 
-> **历史实机核验记录（2026-12-29~30）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 上拉 `4.7 kΩ` / 空闲 `3.3 V`，`P4` 拔帽隔离通过；紫色无 LDO **SCD40** 实测通过（呼气峰值 `8000 ppm`）；ESP32-C3 Wi-Fi 无线桥（`192.168.31.137:9527`）与 ST-Link V2 SWD 不断 Wi-Fi 一键烧录全通过；`2026-12-30` 已补齐 STM32 每 5 s 上报 `0x83 CMD_ENV_TELEMETRY`（`FW v2.9.4`）并上线 Windows 桌面伴侣 App（PySide6 + PyQtGraph + SQLite WAL），实机验证连续入库正常。
-> **Git / GitHub 状态（2026-12-30）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；主分支 **`main`**（含 `v2.9.4` 固件、`0x83` 环境遥测与 Windows 桌面伴侣 App）。
+> **历史实机核验记录（2026-12-29~30）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 上拉 `4.7 kΩ` / 空闲 `3.3 V`，`P4` 拔帽隔离通过；紫色无 LDO **SCD40** 实测通过（呼气峰值 `8000 ppm`）；ESP32-C3 Wi-Fi 无线桥（`192.168.31.137:9527`）与 ST-Link V2 SWD 不断 Wi-Fi 一键烧录全通过；`2026-12-30` 已补齐 STM32 每 5 s 上报 `0x83 CMD_ENV_TELEMETRY` 与 Windows 桌面伴侣 App（PySide6 + PyQtGraph + SQLite WAL），并更换板载 CR1220 电池后实机通过 **STM32 外部 32.768 kHz LSE RTC 离线时钟**（`FW v2.9.5`，`BDCR=0x00008103`，`DR1=0xA55A`，`DR2=0x5AA5`，离线走时与 `* RTC` 徽章正常）。
+> **Git / GitHub 状态（2026-12-30）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；主分支 **`main`**（含 `v2.9.5` 固件、LSE RTC 离线时钟、`0x83` 环境遥测与 Windows 桌面伴侣 App）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
-- **当前源码版本**：协议 `DEV_INFO` 上报 **`FW v2.9.4`**（新增在线 5 s 周期上报 `0x83 CMD_ENV_TELEMETRY`）；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
-- **本机构建资源实测**（`minstm32_f103rc`，`2026-12-30` ST-Link 实机烧录验证，含 `SERIAL_RX_BUFFER_SIZE=512`、1H/8H 趋势、会话状态机、`0x83` 上报、坦克大战与俄罗斯方块）：
-  - **Flash（text + data）**：**`98,272 B`** / 262,144 B（`37.5%`）
-  - **静态 RAM（data + bss）**：**`16,628 B`** / 49,152 B（`33.8%`，剩余 **`32,524 B`** 供栈与堆）
+- **当前源码版本**：协议 `DEV_INFO` 上报 **`FW v2.9.5`**（含在线 5 s 周期上报 `0x83` 与外部 LSE 硬件 RTC 离线时钟/`0x86` 诊断）；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
+- **本机构建资源实测**（`minstm32_f103rc`，`2026-12-30` ST-Link 实机烧录验证，含 `SERIAL_RX_BUFFER_SIZE=512`、1H/8H 趋势、会话状态机、`0x83` 上报、LSE RTC、坦克大战与俄罗斯方块）：
+  - **Flash（text + data）**：**`100,024 B`** / 262,144 B（`38.2%`）
+  - **静态 RAM（data + bss）**：**`16,632 B`** / 49,152 B（`33.8%`，剩余 **`32,520 B`** 供栈与堆）
 - **核心源码模块**：
   - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：8 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、红外/诊断帧处理、SCD40 全页后台采集与 MCU 负载统计（仅在真实渲染/工作帧计入 `mcuBusyUs`）。
   - [src/tetris_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.h) / [src/tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.cpp)：平台无关俄罗斯方块核心引擎（`10×20` 棋盘、7-bag 随机、顺时针旋转 + 踢墙、幽灵落点、360 ms 锁定延迟、110 ms 消行闪白、计分/等级加速），配套 PC 单元测试 [test_host/test_tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_tetris_core.cpp)（4/4 通过）。
@@ -110,7 +110,7 @@
 - [pc_monitor.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/pc_monitor.py)：命令行伴侣程序（纯终端调试备用；内置 `DTR=False, RTS=False`）。
 - [read_ir_diag.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/read_ir_diag.py)：命令行红外诊断与抓包工具（`CMD_GET_DIAG 0x0B` → `CMD_IR_DIAG 0x84` / `CMD_IR_PULSES 0x85`，支持 `--watch` 与 `--pulses`）。
 - [data_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/data_feeds.py)：天气与金融行情数据源。
-- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & `test_*.py`：二进制帧协议编解码（含 `0x83`）与全量单元测试（15/15 通过）。
+- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) / [read_rtc_diag.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/read_rtc_diag.py) & `test_*.py`：二进制帧协议编解码（含 `0x83`、`0x86`）与全量单元测试（16/16 通过）。
 
 ### 4.3 ESP32-C3 无线串口桥工程：`03_firmware/esp32c3_wifi_bridge/`
 - **当前分支与提交**：`feat/wifi-bridge`（`e7aad78`），支持明文 TCP（当前日常家用）与 mTLS 双向认证（通过 `BRIDGE_ENABLE_MTLS` 一键切换，[gen_mtls_certs.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/gen_mtls_certs.py) 生成证书）。
