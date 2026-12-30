@@ -30,7 +30,6 @@ from pc_monitor import (
     WindowsSmtcReader,
     WindowsVolumeController,
     _read_link_nonblocking,
-    collect_top5_ram_apps,
     connect_tcp_transport,
     is_valid_dev_info,
     select_and_connect_port,
@@ -45,8 +44,6 @@ from protocol import (
     build_markets,
     build_markets_1y,
     build_media_detail,
-    build_ram_top5,
-    build_sys_stats,
     build_weather,
     parse_dev_event,
     parse_dev_info,
@@ -54,6 +51,7 @@ from protocol import (
     parse_env_telemetry,
     parse_mcu_status,
 )
+from sys_slow_collector import SlowSysCollector, SysPushSession
 from transport import TlsConfig, TransportError
 
 
@@ -91,6 +89,9 @@ class CompanionEngine:
         on_mcu_status: Optional[Callable[[McuStatus], None]] = None,
         on_backfill: Optional[Callable[[BackfillSummary], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
+        slow_collector: Optional[SlowSysCollector] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._cfg_lock = threading.Lock()
         self._config = config
@@ -101,6 +102,8 @@ class CompanionEngine:
         self._on_mcu_status = on_mcu_status
         self._on_backfill = on_backfill
         self._on_log = on_log
+        self._clock = clock
+        self._sleep_fn = sleep_fn
 
         self._stop_evt = threading.Event()
         self._reconnect_evt = threading.Event()
@@ -110,6 +113,11 @@ class CompanionEngine:
         self._smtc = WindowsSmtcReader()
         self._weather_feed = WeatherFeed(city_override=config.city or None)
         self._market_feed = MarketFeed()
+        self._slow_collector = slow_collector or SlowSysCollector(
+            interval_sec=4.0,
+            on_error=self._emit_log,
+            clock=self._clock,
+        )
 
         self._conn_snap = ConnectionSnapshot(
             state="disconnected",
@@ -167,6 +175,7 @@ class CompanionEngine:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_evt.clear()
+        self._slow_collector.start()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="companion-engine")
         self._thread.start()
 
@@ -175,6 +184,7 @@ class CompanionEngine:
         self._reconnect_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        self._slow_collector.stop(timeout=2.0)
         self._smtc.close()
         self._weather_feed.close()
         self._market_feed.close()
@@ -190,9 +200,10 @@ class CompanionEngine:
         )
 
     def _run_loop(self) -> None:
+        self._slow_collector.start()
         psutil.cpu_percent(interval=None)
         prev_net = psutil.net_io_counters()
-        prev_t = time.monotonic()
+        prev_t = self._clock()
         seq = 0
 
         while not self._stop_evt.is_set():
@@ -238,7 +249,7 @@ class CompanionEngine:
 
             try:
                 with link:
-                    handshake_ts = time.monotonic()
+                    handshake_ts = self._clock()
                     last_media_tuple = None
                     last_media_push = 0.0
                     last_vol_poll = 0.0
@@ -246,11 +257,8 @@ class CompanionEngine:
                     last_weather_push = 0.0
                     last_market_push = 0.0
                     last_market_1y_push = 0.0
-                    last_slow_sys_poll = 0.0
                     last_resync_ms = handshake_ts
-                    cached_cpu_mhz = 0
-                    cached_top5: list[tuple[str, int]] = []
-                    next_sys_push = 0.0
+                    sys_push = SysPushSession()
                     backfill = BackfillSyncClient(self._store)
                     # 仅对支持离线补传的 FW (>= 2.9.6) 发起补传；旧固件自动跳过，不产生多余重试
                     fw_tuple = (dev_info.fw_major, dev_info.fw_minor, dev_info.fw_patch)
@@ -258,7 +266,7 @@ class CompanionEngine:
                         backfill.start_sync(handshake_ts + 0.25)
 
                     while not self._stop_evt.is_set() and not self._reconnect_evt.is_set():
-                        t_loop = time.monotonic()
+                        t_loop = self._clock()
                         vol_changed = False
 
                         # 1. 处理开发板上报帧（0x82 DEV_INFO / 0x81 控音 / 0x83 环境遥测）
@@ -268,7 +276,7 @@ class CompanionEngine:
                                 if frame.cmd == Cmd.DEV_INFO:
                                     info = parse_dev_info(frame.payload)
                                     if is_valid_dev_info(info):
-                                        now_rs = time.monotonic()
+                                        now_rs = self._clock()
                                         if should_resync_on_dev_info(
                                             info, dev_info, handshake_ts, now_rs, last_resync_ms
                                         ):
@@ -281,8 +289,7 @@ class CompanionEngine:
                                                 f"设备复位重连 {port_name} (FW {fw_str})",
                                             )
                                             last_resync_ms = now_rs
-                                            next_sys_push = 0.0
-                                            last_slow_sys_poll = 0.0
+                                            sys_push.reset_session()
                                             last_media_push = 0.0
                                             last_weather_push = 0.0
                                             last_market_push = 0.0
@@ -320,7 +327,7 @@ class CompanionEngine:
                                 elif frame.cmd == Cmd.ENV_BACKLOG:
                                     bresp = parse_env_backlog(frame.payload)
                                     if bresp is not None:
-                                        summary = backfill.on_response(bresp, now_mono=time.monotonic())
+                                        summary = backfill.on_response(bresp, now_mono=self._clock())
                                         if summary is not None:
                                             self._emit_log(
                                                 f"[SYNC] ok={summary.ok} +{summary.inserted} dup={summary.duplicates} "
@@ -344,54 +351,46 @@ class CompanionEngine:
                                 except Exception:
                                     pass
 
-                        # 2. 按周期推送页面 2 系统指标 + Top5 进程
-                        interval = max(0.2, float(cfg.interval_sec))
-                        if t_loop >= next_sys_push:
-                            next_sys_push = t_loop + interval
-                            cpu_pct = int(round(psutil.cpu_percent(interval=None)))
-                            refresh_slow = (last_slow_sys_poll == 0.0) or ((t_loop - last_slow_sys_poll) >= 4.0)
-                            if refresh_slow:
-                                freq = psutil.cpu_freq()
-                                cached_cpu_mhz = int(round(freq.current)) if freq and freq.current else 0
-                                cached_top5 = collect_top5_ram_apps()
-                                last_slow_sys_poll = t_loop
+                        # 1.8 非阻塞错峰发送待发 Top5 进程榜单（0x07，在 0x05 后 ~12ms）
+                        seq, _ = sys_push.poll_pending_top5(link, seq, self._clock())
 
+                        # 2. 按周期推送页面 2 系统指标（0x05），直接读取后台慢采集不可变快照
+                        interval = max(0.2, float(cfg.interval_sec))
+                        now_sys = self._clock()
+                        if now_sys >= sys_push.next_sys_push:
+                            cpu_pct = int(round(psutil.cpu_percent(interval=None)))
                             vm = psutil.virtual_memory()
                             ram_pct = int(round(vm.percent))
                             ram_used_mb = int(vm.used // (1024 * 1024))
                             ram_total_mb = int(vm.total // (1024 * 1024))
 
                             cur_net = psutil.net_io_counters()
-                            now_t = time.monotonic()
+                            now_t = self._clock()
                             dt = max(0.05, now_t - prev_t)
                             rx_bps = max(0, int((cur_net.bytes_recv - prev_net.bytes_recv) / dt))
                             tx_bps = max(0, int((cur_net.bytes_sent - prev_net.bytes_sent) / dt))
                             prev_net = cur_net
                             prev_t = now_t
 
+                            slow_snap = self._slow_collector.get_snapshot()
                             now_dt = datetime.datetime.now()
-                            link.write(
-                                build_sys_stats(
-                                    seq=seq,
-                                    cpu_pct=cpu_pct,
-                                    ram_pct=ram_pct,
-                                    cpu_mhz=cached_cpu_mhz,
-                                    ram_used_mb=ram_used_mb,
-                                    ram_total_mb=ram_total_mb,
-                                    net_rx_bps=rx_bps,
-                                    net_tx_bps=tx_bps,
-                                    hour=now_dt.hour,
-                                    minute=now_dt.minute,
-                                    second=now_dt.second,
-                                )
+                            seq, sent_sys = sys_push.maybe_push_sys_stats(
+                                link=link,
+                                seq=seq,
+                                interval_sec=interval,
+                                now_mono=now_t,
+                                slow_snap=slow_snap,
+                                cpu_pct=cpu_pct,
+                                ram_pct=ram_pct,
+                                ram_used_mb=ram_used_mb,
+                                ram_total_mb=ram_total_mb,
+                                rx_bps=rx_bps,
+                                tx_bps=tx_bps,
+                                now_dt=now_dt,
+                                clock=self._clock,
                             )
-                            seq = (seq + 1) & 0xFF
-                            if refresh_slow:
-                                time.sleep(0.012)
-                                link.write(build_ram_top5(seq=seq, entries=cached_top5))
-                                seq = (seq + 1) & 0xFF
 
-                            if self._on_pc_status is not None:
+                            if sent_sys and self._on_pc_status is not None:
                                 _, m_title, _, _, _ = self._smtc.get_snapshot()
                                 ws = self._weather_feed.get_snapshot()
                                 w_sum = f"{ws.city} {ws.temp_c}°C {ws.cond}" if ws.valid else f"{ws.city} --"
@@ -412,7 +411,7 @@ class CompanionEngine:
                                     pass
 
                         # 3. 媒体与音量推送 (0x06)
-                        now_m = time.monotonic()
+                        now_m = self._clock()
                         if vol_changed or (now_m - last_vol_poll >= 0.12):
                             vol_pct, muted = self._vol_ctrl.get_state()
                             last_vol_poll = now_m
@@ -473,11 +472,14 @@ class CompanionEngine:
                             seq = (seq + 1) & 0xFF
                             last_market_1y_push = now_m
 
-                        # 短步进等待，保持按键控音 ~30ms 响应
-                        now_s = time.monotonic()
-                        rem = min(next_sys_push - now_s, 0.03)
+                        # 5.8 再次检查 0x07 错峰发送
+                        seq, _ = sys_push.poll_pending_top5(link, seq, self._clock())
+
+                        # 短步进等待，保持按键控音 ~30ms 响应并兼顾 12ms 0x07 错峰截止
+                        now_s = self._clock()
+                        rem = min(sys_push.next_deadline() - now_s, 0.03)
                         if rem > 0.001 and getattr(link, "in_waiting", 0) == 0:
-                            time.sleep(rem)
+                            self._sleep_fn(rem)
 
             except (TransportError, serial.SerialException, OSError) as exc:
                 self._emit_conn("disconnected", cfg.mode, target_ep, "--", f"链路断开：{exc}")
@@ -485,9 +487,9 @@ class CompanionEngine:
                 self._wait_interruptible(2.0)
 
     def _wait_interruptible(self, seconds: float) -> None:
-        deadline = time.monotonic() + seconds
+        deadline = self._clock() + seconds
         while not self._stop_evt.is_set() and not self._reconnect_evt.is_set():
-            rem = deadline - time.monotonic()
+            rem = deadline - self._clock()
             if rem <= 0:
                 break
-            time.sleep(min(0.1, rem))
+            self._sleep_fn(min(0.1, rem))

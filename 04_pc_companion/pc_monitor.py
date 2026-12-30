@@ -28,17 +28,17 @@ from data_feeds import MarketFeed, WeatherFeed
 from protocol import (
     Cmd,
     DevEventType,
+    DevInfo,
     FrameParser,
     build_heartbeat,
     build_markets,
     build_markets_1y,
     build_media_detail,
-    build_ram_top5,
-    build_sys_stats,
     build_weather,
     parse_dev_event,
     parse_dev_info,
 )
+from sys_slow_collector import SlowSysCollector, SysPushSession, collect_top5_ram_apps
 from transport import (
     ByteTransport,
     TcpTlsTransport,
@@ -427,36 +427,24 @@ def fmt_bps(bps: float) -> str:
     return f"{bps / 1024:5.1f} KB/s"
 
 
-def collect_top5_ram_apps() -> list[tuple[str, int]]:
-    """按进程名聚合（合并同名多进程如 chrome/Code）并返回内存占用前 5 名 (name, rss_mb)。"""
-    totals: dict[str, int] = {}
-    display_names: dict[str, str] = {}
-    for proc in psutil.process_iter(["name", "memory_info"]):
-        try:
-            name = (proc.info.get("name") or "").strip()
-            mi = proc.info.get("memory_info")
-            if not name or mi is None or mi.rss <= 0:
-                continue
-            low = name.lower()
-            if low in ("system idle process", "memory compression", "memcompression", "svchost.exe", "svchost"):
-                continue
-            base = name[:-4] if low.endswith(".exe") else name
-            key = base.lower()
-            totals[key] = totals.get(key, 0) + int(mi.rss)
-            if key not in display_names:
-                display_names[key] = base
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
-
-    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:5]
-    return [(display_names[k], max(1, v // (1024 * 1024))) for k, v in ranked]
-
-
-def run_monitor(args: argparse.Namespace) -> int:
+def run_monitor(
+    args: argparse.Namespace,
+    *,
+    slow_collector: Optional[SlowSysCollector] = None,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+    stop_evt: Optional[threading.Event] = None,
+) -> int:
     vol_ctrl = WindowsVolumeController()
     smtc = WindowsSmtcReader()
     weather_feed = WeatherFeed(city_override=args.city)
     market_feed = MarketFeed()
+    collector = slow_collector or SlowSysCollector(
+        interval_sec=4.0,
+        on_error=lambda msg: print(msg, flush=True),
+        clock=clock,
+    )
+    collector.start()
 
     print("=== Windows PC Multi-Page Monitor -> MiniSTM32 (320x240) ===")
     print(f"  Volume Backend   : {'pycaw (Windows Master)' if vol_ctrl.available else 'fallback (VK media keys)'}")
@@ -467,7 +455,7 @@ def run_monitor(args: argparse.Namespace) -> int:
 
     psutil.cpu_percent(interval=None)
     prev_net = psutil.net_io_counters()
-    prev_t = time.monotonic()
+    prev_t = clock()
     seq = 0
 
     tls_cfg = TlsConfig(
@@ -479,23 +467,27 @@ def run_monitor(args: argparse.Namespace) -> int:
     )
 
     try:
-        while True:
+        while stop_evt is None or not stop_evt.is_set():
             try:
                 if getattr(args, "tcp", None):
                     port_name, ser, dev_info, seq, parser = connect_tcp_transport(
                         args.tcp,
                         tls_cfg,
                         seq,
+                        clock=clock,
+                        sleep_fn=sleep_fn,
                     )
                 else:
                     port_name, ser, dev_info, seq, parser = select_and_connect_port(
                         args.port,
                         args.baud,
                         seq,
+                        clock=clock,
+                        sleep_fn=sleep_fn,
                     )
             except (TransportError, ValueError, serial.SerialException, OSError) as exc:
                 print(f"[WARN]  连接失败 ({exc})，2 秒后重试...", flush=True)
-                time.sleep(2.0)
+                sleep_fn(2.0)
                 continue
 
             if not port_name or ser is None or dev_info is None or parser is None:
@@ -505,12 +497,12 @@ def run_monitor(args: argparse.Namespace) -> int:
                     print(f"[WAIT] 指定端口 {args.port} 未通过握手，2 秒后重试...", flush=True)
                 else:
                     print("[WAIT] 未发现通过握手的 STM32 设备，2 秒后重试...", flush=True)
-                time.sleep(2.0)
+                sleep_fn(2.0)
                 continue
 
             try:
                 with ser:
-                    handshake_ts = time.monotonic()
+                    handshake_ts = clock()
                     last_media_tuple = None
                     last_media_push = 0.0
                     last_vol_poll = 0.0
@@ -518,11 +510,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                     last_weather_push = 0.0
                     last_market_push = 0.0
                     last_market_1y_push = 0.0
-                    last_slow_sys_poll = 0.0
                     last_resync_ms = handshake_ts
-                    cached_cpu_mhz = 0
-                    cached_top5: list[tuple[str, int]] = []
-                    next_sys_push = 0.0
+                    sys_push = SysPushSession()
                     print(
                         f"[OK]   握手成功 {port_name} | "
                         f"FW v{dev_info.fw_major}.{dev_info.fw_minor}.{dev_info.fw_patch} "
@@ -530,8 +519,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                         flush=True,
                     )
 
-                    while True:
-                        t_loop = time.monotonic()
+                    while stop_evt is None or not stop_evt.is_set():
+                        t_loop = clock()
                         vol_changed = False
 
                         # 1. 处理开发板上报帧（DEV_INFO + 页面 2 按键控音 DEV_EVENT）
@@ -541,7 +530,7 @@ def run_monitor(args: argparse.Namespace) -> int:
                                 if frame.cmd == Cmd.DEV_INFO:
                                     info = parse_dev_info(frame.payload)
                                     if is_valid_dev_info(info):
-                                        now_rs = time.monotonic()
+                                        now_rs = clock()
                                         if should_resync_on_dev_info(
                                             info, dev_info, handshake_ts, now_rs, last_resync_ms
                                         ):
@@ -551,8 +540,7 @@ def run_monitor(args: argparse.Namespace) -> int:
                                                 flush=True,
                                             )
                                             last_resync_ms = now_rs
-                                            next_sys_push = 0.0
-                                            last_slow_sys_poll = 0.0
+                                            sys_push.reset_session()
                                             last_media_push = 0.0
                                             last_weather_push = 0.0
                                             last_market_push = 0.0
@@ -569,54 +557,46 @@ def run_monitor(args: argparse.Namespace) -> int:
                                             vol_changed = True
                                             print(f"[KEY1] VOL+ -> {v}% (muted={m})", flush=True)
 
-                        # 2. 按严格 1s 周期采集并推送页面 1：CPU / 网络 / 内存（Top5 进程与主频每 4s 刷新以降低 CPU 开销）
-                        if t_loop >= next_sys_push:
-                            next_sys_push = t_loop + args.interval
-                            cpu_pct = int(round(psutil.cpu_percent(interval=None)))
-                            refresh_slow = (last_slow_sys_poll == 0.0) or ((t_loop - last_slow_sys_poll) >= 4.0)
-                            if refresh_slow:
-                                freq = psutil.cpu_freq()
-                                cached_cpu_mhz = int(round(freq.current)) if freq and freq.current else 0
-                                cached_top5 = collect_top5_ram_apps()
-                                last_slow_sys_poll = t_loop
+                        # 1.8 非阻塞错峰发送待发 Top5 进程榜单（0x07，在 0x05 后 ~12ms）
+                        seq, _ = sys_push.poll_pending_top5(ser, seq, clock())
 
+                        # 2. 按严格周期采集并推送页面 2 系统指标（0x05），直接读后台慢采集快照
+                        now_sys = clock()
+                        if now_sys >= sys_push.next_sys_push:
+                            cpu_pct = int(round(psutil.cpu_percent(interval=None)))
                             vm = psutil.virtual_memory()
                             ram_pct = int(round(vm.percent))
                             ram_used_mb = int(vm.used // (1024 * 1024))
                             ram_total_mb = int(vm.total // (1024 * 1024))
 
                             cur_net = psutil.net_io_counters()
-                            now_t = time.monotonic()
+                            now_t = clock()
                             dt = max(0.05, now_t - prev_t)
                             rx_bps = max(0, int((cur_net.bytes_recv - prev_net.bytes_recv) / dt))
                             tx_bps = max(0, int((cur_net.bytes_sent - prev_net.bytes_sent) / dt))
                             prev_net = cur_net
                             prev_t = now_t
 
+                            slow_snap = collector.get_snapshot()
                             now_dt = datetime.datetime.now()
-                            ser.write(
-                                build_sys_stats(
-                                    seq=seq,
-                                    cpu_pct=cpu_pct,
-                                    ram_pct=ram_pct,
-                                    cpu_mhz=cached_cpu_mhz,
-                                    ram_used_mb=ram_used_mb,
-                                    ram_total_mb=ram_total_mb,
-                                    net_rx_bps=rx_bps,
-                                    net_tx_bps=tx_bps,
-                                    hour=now_dt.hour,
-                                    minute=now_dt.minute,
-                                    second=now_dt.second,
-                                )
+                            seq, sent_sys = sys_push.maybe_push_sys_stats(
+                                link=ser,
+                                seq=seq,
+                                interval_sec=args.interval,
+                                now_mono=now_t,
+                                slow_snap=slow_snap,
+                                cpu_pct=cpu_pct,
+                                ram_pct=ram_pct,
+                                ram_used_mb=ram_used_mb,
+                                ram_total_mb=ram_total_mb,
+                                rx_bps=rx_bps,
+                                tx_bps=tx_bps,
+                                now_dt=now_dt,
+                                clock=clock,
                             )
-                            seq = (seq + 1) & 0xFF
-                            if refresh_slow:
-                                time.sleep(0.012)
-                                ser.write(build_ram_top5(seq=seq, entries=cached_top5))
-                                seq = (seq + 1) & 0xFF
 
-                            if args.verbose:
-                                top1 = f"{cached_top5[0][0]}:{cached_top5[0][1]}M" if cached_top5 else "-"
+                            if sent_sys and args.verbose:
+                                top1 = f"{slow_snap.top5[0][0]}:{slow_snap.top5[0][1]}M" if slow_snap.top5 else "-"
                                 _, title_v, _, _, _ = smtc.get_snapshot()
                                 print(
                                     f"[{now_dt.strftime('%H:%M:%S')}] "
@@ -627,7 +607,7 @@ def run_monitor(args: argparse.Namespace) -> int:
                                 )
 
                         # 3. 采集并推送页面 2：音量 / 静音 / 正在播放多媒体详情
-                        now_m = time.monotonic()
+                        now_m = clock()
                         if vol_changed or (now_m - last_vol_poll >= 0.12):
                             vol_pct, muted = vol_ctrl.get_state()
                             last_vol_poll = now_m
@@ -690,18 +670,22 @@ def run_monitor(args: argparse.Namespace) -> int:
                             seq = (seq + 1) & 0xFF
                             last_market_1y_push = now_m
 
-                        # 短步进等待，保证按键控音响应极快（~30ms）
-                        now_s = time.monotonic()
-                        rem = min(next_sys_push - now_s, 0.03)
+                        # 5.8 再次检查 0x07 错峰发送
+                        seq, _ = sys_push.poll_pending_top5(ser, seq, clock())
+
+                        # 短步进等待，保证按键控音响应极快（~30ms）并兼顾 12ms 0x07 错峰
+                        now_s = clock()
+                        rem = min(sys_push.next_deadline() - now_s, 0.03)
                         if rem > 0.001 and getattr(ser, "in_waiting", 0) == 0:
-                            time.sleep(rem)
+                            sleep_fn(rem)
 
             except (TransportError, serial.SerialException, OSError) as exc:
                 print(f"[DISC] 链路断开 ({exc})，2 秒后自动重连...", flush=True)
-                time.sleep(2.0)
+                sleep_fn(2.0)
     except KeyboardInterrupt:
         print("\n[EXIT] 已停止 Windows PC 双页监控发送端。")
     finally:
+        collector.stop(timeout=2.0)
         smtc.close()
         weather_feed.close()
         market_feed.close()
