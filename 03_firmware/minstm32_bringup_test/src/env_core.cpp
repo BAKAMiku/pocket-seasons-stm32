@@ -74,19 +74,12 @@ const char* stateLabel(EnvState st) {
 }
 
 EnvCore::EnvCore()
-    : snap_{},
-      lastTrendMs_(0),
-      hasTrendAnchor_(false),
-      bucket24hStartMs_(0),
-      has24hAnchor_(false),
-      accCo2Sum_(0),
-      accTempSum_(0),
-      accHumiSum_(0),
-      accCo2Cnt_(0),
-      accTrhCnt_(0),
-      accPm25Sum_(0),
-      accPm10Sum_(0),
-      accPmCnt_(0) {}
+    : snap_{}, acc1h_{}, acc8h_{} {}
+
+void EnvCore::resetAccum(BucketAccum& acc, uint32_t nowMs) {
+    memset(&acc, 0, sizeof(acc));
+    acc.startMs = nowMs;
+}
 
 void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
     memset(&snap_, 0, sizeof(snap_));
@@ -107,18 +100,8 @@ void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
     snap_.pm.source  = SRC_NONE;
     snap_.pm.state   = ENV_WAIT;
 
-    lastTrendMs_      = nowMs;
-    hasTrendAnchor_   = false;
-    bucket24hStartMs_ = nowMs;
-    has24hAnchor_     = false;
-    accCo2Sum_        = 0;
-    accTempSum_       = 0;
-    accHumiSum_       = 0;
-    accCo2Cnt_        = 0;
-    accTrhCnt_        = 0;
-    accPm25Sum_       = 0;
-    accPm10Sum_       = 0;
-    accPmCnt_         = 0;
+    resetAccum(acc1h_, nowMs);
+    resetAccum(acc8h_, nowMs);
 }
 
 void EnvCore::setPeriodMs(uint32_t periodMs) {
@@ -134,6 +117,7 @@ void EnvCore::setBusProbeResult(bool eepromAck, bool scd40Ack) {
 }
 
 void EnvCore::setScd40Sleeping(bool sleeping, uint32_t nowMs) {
+    (void)nowMs;
     if (sleeping) {
         snap_.co2.state = ENV_SLEEPING;
         snap_.trH.state = ENV_SLEEPING;
@@ -146,7 +130,6 @@ void EnvCore::setScd40Sleeping(bool sleeping, uint32_t nowMs) {
             snap_.trH.state = ENV_WAIT;
             snap_.trH.consecutiveFail = 0;
         }
-        lastTrendMs_ = nowMs;
     }
 }
 
@@ -187,8 +170,6 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
         return false;
     }
 
-    bool wasInvalid = (snap_.co2.state != ENV_OK);
-
     snap_.co2Ppm  = sample.co2Ppm;
     snap_.tempX10 = sample.tempX10;
     snap_.humiX10 = sample.humiX10;
@@ -207,28 +188,28 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
     snap_.trH.consecutiveFail = 0;
     snap_.trH.everValid       = true;
 
-    if (!hasTrendAnchor_ || wasInvalid || (uint32_t)(nowMs - lastTrendMs_) >= snap_.periodMs) {
-        pushTrend(sample.co2Ppm, sample.tempX10, sample.humiX10,
-                  (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH), nowMs);
-        hasTrendAnchor_ = true;
-    }
+    // Accumulate into 1h (1 min/bucket) and 8h (5 min/bucket) pure-SRAM ring buffers
+    auto feedAccum = [&](BucketAccum& acc, TrendSlot* ring, uint8_t cap,
+                         uint8_t& head, uint8_t& count, uint32_t bucketMs) {
+        if (!acc.hasAnchor) {
+            acc.startMs   = nowMs;
+            acc.hasAnchor = true;
+        } else {
+            advanceBuckets(acc, ring, cap, head, count, bucketMs, nowMs);
+        }
+        if (acc.co2Cnt < 65000U) {
+            acc.co2Sum += sample.co2Ppm;
+            acc.co2Cnt++;
+        }
+        if (acc.trhCnt < 65000U) {
+            acc.tempSum += sample.tempX10;
+            acc.humiSum += sample.humiX10;
+            acc.trhCnt++;
+        }
+    };
 
-    // Accumulate into 24-hour 15-minute SRAM bucket
-    if (!has24hAnchor_) {
-        bucket24hStartMs_ = nowMs;
-        has24hAnchor_ = true;
-    } else {
-        advance24hBuckets(nowMs);
-    }
-    if (accCo2Cnt_ < 65000U) {
-        accCo2Sum_ += sample.co2Ppm;
-        accCo2Cnt_++;
-    }
-    if (accTrhCnt_ < 65000U) {
-        accTempSum_ += sample.tempX10;
-        accHumiSum_ += sample.humiX10;
-        accTrhCnt_++;
-    }
+    feedAccum(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, TREND_1H_BUCKET_MS);
+    feedAccum(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, TREND_8H_BUCKET_MS);
 
     return true;
 }
@@ -254,80 +235,80 @@ void EnvCore::tick(uint32_t nowMs) {
         snap_.trH.state = ENV_STALE;
     }
 
-    // Record trend gaps on schedule when sensor is not OK (never zero-fill gaps)
-    if (hasTrendAnchor_ &&
-        snap_.co2.state != ENV_OK &&
-        (uint32_t)(nowMs - lastTrendMs_) >= snap_.periodMs) {
-        pushTrend(0, 0, 0, 0, nowMs);
+    if (acc1h_.hasAnchor) {
+        advanceBuckets(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, TREND_1H_BUCKET_MS, nowMs);
     }
-
-    if (has24hAnchor_) {
-        advance24hBuckets(nowMs);
+    if (acc8h_.hasAnchor) {
+        advanceBuckets(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, TREND_8H_BUCKET_MS, nowMs);
     }
 }
 
-void EnvCore::advance24hBuckets(uint32_t nowMs) {
-    uint8_t steps = 0;
-    while ((uint32_t)(nowMs - bucket24hStartMs_) >= TREND_24H_BUCKET_MS && steps < TREND_24H_LEN) {
-        flush24hBucket();
-        bucket24hStartMs_ += TREND_24H_BUCKET_MS;
-        steps++;
-    }
-    if ((uint32_t)(nowMs - bucket24hStartMs_) >= TREND_24H_BUCKET_MS) {
-        bucket24hStartMs_ = nowMs;
-    }
-}
-
-void EnvCore::flush24hBucket() {
-    Trend24hSlot slot{};
-    if (accCo2Cnt_ > 0) {
-        slot.co2Ppm = (uint16_t)((accCo2Sum_ + (accCo2Cnt_ / 2U)) / accCo2Cnt_);
+TrendSlot EnvCore::buildSlotFromAccum(const BucketAccum& acc) {
+    TrendSlot slot{};
+    if (acc.co2Cnt > 0) {
+        slot.co2Ppm = (uint16_t)((acc.co2Sum + (acc.co2Cnt / 2U)) / acc.co2Cnt);
         slot.validMask |= TREND_VALID_CO2;
     }
-    if (accTrhCnt_ > 0) {
-        int32_t half = (accTempSum_ >= 0) ? (int32_t)(accTrhCnt_ / 2U) : -(int32_t)(accTrhCnt_ / 2U);
-        slot.tempX10 = (int16_t)((accTempSum_ + half) / (int32_t)accTrhCnt_);
-        slot.humiX10 = (uint16_t)((accHumiSum_ + (accTrhCnt_ / 2U)) / accTrhCnt_);
+    if (acc.trhCnt > 0) {
+        int32_t half = (acc.tempSum >= 0) ? (int32_t)(acc.trhCnt / 2U) : -(int32_t)(acc.trhCnt / 2U);
+        slot.tempX10 = (int16_t)((acc.tempSum + half) / (int32_t)acc.trhCnt);
+        slot.humiX10 = (uint16_t)((acc.humiSum + (acc.trhCnt / 2U)) / acc.trhCnt);
         slot.validMask |= TREND_VALID_TRH;
     }
-    if (accPmCnt_ > 0) {
-        slot.pm25Ug = (uint16_t)((accPm25Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
-        slot.pm10Ug = (uint16_t)((accPm10Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
+    if (acc.pmCnt > 0) {
+        slot.pm25Ug = (uint16_t)((acc.pm25Sum + (acc.pmCnt / 2U)) / acc.pmCnt);
+        slot.pm10Ug = (uint16_t)((acc.pm10Sum + (acc.pmCnt / 2U)) / acc.pmCnt);
         slot.validMask |= TREND_VALID_PM;
     }
-    pushTrend24h(slot);
-
-    accCo2Sum_  = 0;
-    accTempSum_ = 0;
-    accHumiSum_ = 0;
-    accCo2Cnt_  = 0;
-    accTrhCnt_  = 0;
-    accPm25Sum_ = 0;
-    accPm10Sum_ = 0;
-    accPmCnt_   = 0;
+    return slot;
 }
 
-void EnvCore::pushTrend24h(const Trend24hSlot& slot) {
-    uint8_t idx = snap_.trend24hHead;
-    snap_.trend24h[idx] = slot;
-    snap_.trend24hHead = (uint8_t)((idx + 1U) % TREND_24H_LEN);
-    if (snap_.trend24hCount < TREND_24H_LEN) {
-        snap_.trend24hCount++;
+void EnvCore::pushSlot(TrendSlot* ring, uint8_t cap, uint8_t& head, uint8_t& count, const TrendSlot& slot) {
+    ring[head] = slot;
+    head = (uint8_t)((head + 1U) % cap);
+    if (count < cap) {
+        count++;
     }
 }
 
-uint8_t EnvCore::getTrend24hCount() const {
-    bool hasActive = (accCo2Cnt_ > 0 || accTrhCnt_ > 0 || accPmCnt_ > 0);
-    uint8_t total = (uint8_t)(snap_.trend24hCount + (hasActive ? 1U : 0U));
-    return (total > TREND_24H_LEN) ? TREND_24H_LEN : total;
+void EnvCore::advanceBuckets(BucketAccum& acc,
+                             TrendSlot* ring,
+                             uint8_t cap,
+                             uint8_t& head,
+                             uint8_t& count,
+                             uint32_t bucketMs,
+                             uint32_t nowMs) {
+    uint8_t steps = 0;
+    while ((uint32_t)(nowMs - acc.startMs) >= bucketMs && steps < cap) {
+        pushSlot(ring, cap, head, count, buildSlotFromAccum(acc));
+        uint32_t nextStart = acc.startMs + bucketMs;
+        resetAccum(acc, nextStart);
+        acc.hasAnchor = true;
+        steps++;
+    }
+    if ((uint32_t)(nowMs - acc.startMs) >= bucketMs) {
+        acc.startMs = nowMs;
+    }
 }
 
-bool EnvCore::getTrend24hAt(uint8_t idx, Trend24hSlot& outSlot) const {
-    bool hasActive = (accCo2Cnt_ > 0 || accTrhCnt_ > 0 || accPmCnt_ > 0);
-    uint8_t archivedUsed = snap_.trend24hCount;
+uint8_t EnvCore::calcSeriesCount(const BucketAccum& acc, uint8_t archivedCount, uint8_t cap) {
+    bool hasActive = (acc.co2Cnt > 0 || acc.trhCnt > 0 || acc.pmCnt > 0);
+    uint8_t total = (uint8_t)(archivedCount + (hasActive ? 1U : 0U));
+    return (total > cap) ? cap : total;
+}
+
+bool EnvCore::readSeriesAt(const BucketAccum& acc,
+                           const TrendSlot* ring,
+                           uint8_t cap,
+                           uint8_t head,
+                           uint8_t archivedCount,
+                           uint8_t idx,
+                           TrendSlot& outSlot) {
+    bool hasActive = (acc.co2Cnt > 0 || acc.trhCnt > 0 || acc.pmCnt > 0);
+    uint8_t archivedUsed = archivedCount;
     uint8_t dropOldest = 0;
-    if (hasActive && archivedUsed >= TREND_24H_LEN) {
-        archivedUsed = (uint8_t)(TREND_24H_LEN - 1U);
+    if (hasActive && archivedUsed >= cap) {
+        archivedUsed = (uint8_t)(cap - 1U);
         dropOldest = 1U;
     }
     uint8_t total = (uint8_t)(archivedUsed + (hasActive ? 1U : 0U));
@@ -335,60 +316,29 @@ bool EnvCore::getTrend24hAt(uint8_t idx, Trend24hSlot& outSlot) const {
         return false;
     }
     if (idx < archivedUsed) {
-        uint8_t start = (snap_.trend24hCount < TREND_24H_LEN) ? 0 : snap_.trend24hHead;
-        uint8_t pos   = (uint8_t)((start + dropOldest + idx) % TREND_24H_LEN);
-        outSlot = snap_.trend24h[pos];
+        uint8_t start = (archivedCount < cap) ? 0 : head;
+        uint8_t pos   = (uint8_t)((start + dropOldest + idx) % cap);
+        outSlot = ring[pos];
         return true;
     }
-    // Live active bucket preview
-    outSlot = Trend24hSlot{};
-    if (accCo2Cnt_ > 0) {
-        outSlot.co2Ppm = (uint16_t)((accCo2Sum_ + (accCo2Cnt_ / 2U)) / accCo2Cnt_);
-        outSlot.validMask |= TREND_VALID_CO2;
-    }
-    if (accTrhCnt_ > 0) {
-        int32_t half = (accTempSum_ >= 0) ? (int32_t)(accTrhCnt_ / 2U) : -(int32_t)(accTrhCnt_ / 2U);
-        outSlot.tempX10 = (int16_t)((accTempSum_ + half) / (int32_t)accTrhCnt_);
-        outSlot.humiX10 = (uint16_t)((accHumiSum_ + (accTrhCnt_ / 2U)) / accTrhCnt_);
-        outSlot.validMask |= TREND_VALID_TRH;
-    }
-    if (accPmCnt_ > 0) {
-        outSlot.pm25Ug = (uint16_t)((accPm25Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
-        outSlot.pm10Ug = (uint16_t)((accPm10Sum_ + (accPmCnt_ / 2U)) / accPmCnt_);
-        outSlot.validMask |= TREND_VALID_PM;
-    }
+    outSlot = buildSlotFromAccum(acc);
     return true;
 }
 
-void EnvCore::pushTrend(uint16_t co2, int16_t tempX10, uint16_t humiX10, uint8_t validMask, uint32_t nowMs) {
-    uint8_t idx = snap_.trendHead;
-    snap_.co2Trend[idx]     = (validMask & TREND_VALID_CO2) ? co2 : 0;
-    snap_.tempTrendX10[idx] = (validMask & TREND_VALID_TRH) ? tempX10 : 0;
-    snap_.humiTrendX10[idx] = (validMask & TREND_VALID_TRH) ? humiX10 : 0;
-    snap_.trendValid[idx]   = validMask;
-
-    snap_.trendHead = (uint8_t)((idx + 1) % TREND_LEN);
-    if (snap_.trendCount < TREND_LEN) {
-        snap_.trendCount++;
-    }
-    lastTrendMs_ = nowMs;
+uint8_t EnvCore::getTrend1hCount() const {
+    return calcSeriesCount(acc1h_, snap_.trend1hCount, TREND_1H_LEN);
 }
 
-bool EnvCore::getTrendAt(uint8_t idx,
-                         uint16_t& outCo2,
-                         int16_t& outTempX10,
-                         uint16_t& outHumiX10,
-                         uint8_t& outValidMask) const {
-    if (idx >= snap_.trendCount) {
-        return false;
-    }
-    uint8_t start = (snap_.trendCount < TREND_LEN) ? 0 : snap_.trendHead;
-    uint8_t pos   = (uint8_t)((start + idx) % TREND_LEN);
-    outCo2        = snap_.co2Trend[pos];
-    outTempX10    = snap_.tempTrendX10[pos];
-    outHumiX10    = snap_.humiTrendX10[pos];
-    outValidMask  = snap_.trendValid[pos];
-    return true;
+bool EnvCore::getTrend1hAt(uint8_t idx, TrendSlot& outSlot) const {
+    return readSeriesAt(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, idx, outSlot);
+}
+
+uint8_t EnvCore::getTrend8hCount() const {
+    return calcSeriesCount(acc8h_, snap_.trend8hCount, TREND_8H_LEN);
+}
+
+bool EnvCore::getTrend8hAt(uint8_t idx, TrendSlot& outSlot) const {
+    return readSeriesAt(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, idx, outSlot);
 }
 
 } // namespace env_core

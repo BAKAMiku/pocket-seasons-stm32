@@ -150,7 +150,7 @@ static void testFaultRecoveryAndTrendGaps() {
     makeScd40Frame(820, 0x6667, 0x5EB9, f2);
 
     EXPECT_TRUE(core.ingestScd40Raw(f1, 5000UL));
-    EXPECT_EQ(core.snapshot().trendCount, 1);
+    EXPECT_EQ(core.getTrend1hCount(), 1);
 
     // 3 consecutive NACKs -> FAULT
     core.reportScd40BusError(10000UL);
@@ -161,34 +161,28 @@ static void testFaultRecoveryAndTrendGaps() {
     EXPECT_EQ(core.snapshot().co2.state, ENV_FAULT);
     EXPECT_EQ(core.snapshot().diag.i2cNackCount, 3);
 
-    // Tick past 2 periods -> trend must record gap slots (validMask == 0), never zero-filled as valid
-    core.tick(15000UL);
-    core.tick(20000UL);
-    EXPECT_EQ(core.snapshot().trendCount, 3);
+    // Tick past 2 one-minute buckets -> 1h trend must record gap slot (validMask == 0)
+    core.tick(5000UL + TREND_1H_BUCKET_MS * 2UL);
+    EXPECT_EQ(core.getTrend1hCount(), 2);
 
-    uint16_t co2 = 0, humi = 0;
-    int16_t temp = 0;
-    uint8_t mask = 0;
-    EXPECT_TRUE(core.getTrendAt(0, co2, temp, humi, mask));
-    EXPECT_EQ(mask, TREND_VALID_CO2 | TREND_VALID_TRH);
-    EXPECT_EQ(co2, 500);
+    TrendSlot slot{};
+    EXPECT_TRUE(core.getTrend1hAt(0, slot));
+    EXPECT_EQ(slot.validMask, TREND_VALID_CO2 | TREND_VALID_TRH);
+    EXPECT_EQ(slot.co2Ppm, 500);
 
-    EXPECT_TRUE(core.getTrendAt(1, co2, temp, humi, mask));
-    EXPECT_EQ(mask, 0);
-
-    EXPECT_TRUE(core.getTrendAt(2, co2, temp, humi, mask));
-    EXPECT_EQ(mask, 0);
+    EXPECT_TRUE(core.getTrend1hAt(1, slot));
+    EXPECT_EQ(slot.validMask, 0);
 
     // Recovery with fresh valid frame
     core.reportScd40Recover();
-    EXPECT_TRUE(core.ingestScd40Raw(f2, 22000UL));
+    EXPECT_TRUE(core.ingestScd40Raw(f2, 5000UL + TREND_1H_BUCKET_MS * 2UL + 5000UL));
     EXPECT_EQ(core.snapshot().co2.state, ENV_OK);
     EXPECT_EQ(core.snapshot().co2.consecutiveFail, 0);
-    EXPECT_EQ(core.snapshot().trendCount, 4);
+    EXPECT_EQ(core.getTrend1hCount(), 3);
 
-    EXPECT_TRUE(core.getTrendAt(3, co2, temp, humi, mask));
-    EXPECT_EQ(mask, TREND_VALID_CO2 | TREND_VALID_TRH);
-    EXPECT_EQ(co2, 820);
+    EXPECT_TRUE(core.getTrend1hAt(2, slot));
+    EXPECT_EQ(slot.validMask, TREND_VALID_CO2 | TREND_VALID_TRH);
+    EXPECT_EQ(slot.co2Ppm, 820);
 }
 
 static void testSleepModeNoFalseStale() {
@@ -204,65 +198,65 @@ static void testSleepModeNoFalseStale() {
     EXPECT_EQ(core.snapshot().co2.state, ENV_WAIT);
 }
 
-static void testTrendRingWraparound() {
+static void test1hRingWraparound() {
     EnvCore core;
     core.init(0, 5000UL, 3);
 
     uint8_t f[9];
-    for (uint16_t i = 0; i < 60; i++) {
+    uint32_t t = 5000UL;
+    for (uint16_t i = 0; i < 75; i++) {
         makeScd40Frame((uint16_t)(400 + i * 10), 0x6667, 0x5EB9, f);
-        EXPECT_TRUE(core.ingestScd40Raw(f, (uint32_t)(i + 1) * 5000UL));
+        EXPECT_TRUE(core.ingestScd40Raw(f, t));
+        t += TREND_1H_BUCKET_MS;
     }
-    EXPECT_EQ(core.snapshot().trendCount, TREND_LEN);
+    EXPECT_EQ(core.getTrend1hCount(), TREND_1H_LEN);
 
-    uint16_t co2 = 0, humi = 0;
-    int16_t temp = 0;
-    uint8_t mask = 0;
-    // 60 pushed, capacity 44 -> oldest is index 16 (400 + 160 = 560), newest is index 59 (400 + 590 = 990)
-    EXPECT_TRUE(core.getTrendAt(0, co2, temp, humi, mask));
-    EXPECT_EQ(co2, 560);
+    TrendSlot slot{};
+    // 75 pushed, capacity 60 -> oldest is index 15 (400 + 150 = 550), newest is index 74 (400 + 740 = 1140)
+    EXPECT_TRUE(core.getTrend1hAt(0, slot));
+    EXPECT_EQ(slot.co2Ppm, 550);
 
-    EXPECT_TRUE(core.getTrendAt(TREND_LEN - 1, co2, temp, humi, mask));
-    EXPECT_EQ(co2, 990);
+    EXPECT_TRUE(core.getTrend1hAt(TREND_1H_LEN - 1, slot));
+    EXPECT_EQ(slot.co2Ppm, 1140);
 }
 
-static void test24hBucketAggregationAndWraparound() {
+static void test8hBucketAggregationAndWraparound() {
     EnvCore core;
     core.init(0, 5000UL, 3);
-    EXPECT_EQ(core.getTrend24hCount(), 0);
+    EXPECT_EQ(core.getTrend8hCount(), 0);
 
     uint8_t f1[9], f2[9];
     makeScd40Frame(500, 0x6667, 0x5EB9, f1);
     makeScd40Frame(700, 0x6667, 0x5EB9, f2);
 
-    // Same 15-min bucket -> live preview shows average (600 ppm)
+    // Same 5-min bucket -> live preview shows average (600 ppm)
     EXPECT_TRUE(core.ingestScd40Raw(f1, 1000UL));
     EXPECT_TRUE(core.ingestScd40Raw(f2, 6000UL));
-    EXPECT_EQ(core.getTrend24hCount(), 1);
+    EXPECT_EQ(core.getTrend8hCount(), 1);
 
-    Trend24hSlot slot{};
-    EXPECT_TRUE(core.getTrend24hAt(0, slot));
+    TrendSlot slot{};
+    EXPECT_TRUE(core.getTrend8hAt(0, slot));
     EXPECT_EQ(slot.co2Ppm, 600);
     EXPECT_EQ(slot.validMask, (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH));
 
-    // Advance 2 buckets (30 min) with no samples -> bucket 0 archived (600), bucket 1 is empty gap (validMask=0)
-    core.tick(1000UL + TREND_24H_BUCKET_MS * 2UL);
-    EXPECT_EQ(core.getTrend24hCount(), 2);
-    EXPECT_TRUE(core.getTrend24hAt(0, slot));
+    // Advance 2 buckets (10 min) with no samples -> bucket 0 archived (600), bucket 1 is empty gap (validMask=0)
+    core.tick(1000UL + TREND_8H_BUCKET_MS * 2UL);
+    EXPECT_EQ(core.getTrend8hCount(), 2);
+    EXPECT_TRUE(core.getTrend8hAt(0, slot));
     EXPECT_EQ(slot.co2Ppm, 600);
-    EXPECT_TRUE(core.getTrend24hAt(1, slot));
+    EXPECT_TRUE(core.getTrend8hAt(1, slot));
     EXPECT_EQ(slot.validMask, 0);
 
     // Push 100 buckets (>96) to verify pure-SRAM ring wraparound
-    uint32_t t = 1000UL + TREND_24H_BUCKET_MS * 2UL;
+    uint32_t t = 1000UL + TREND_8H_BUCKET_MS * 2UL;
     for (uint16_t b = 0; b < 100; b++) {
         uint8_t f[9];
         makeScd40Frame((uint16_t)(400 + b * 10), 0x6667, 0x5EB9, f);
         EXPECT_TRUE(core.ingestScd40Raw(f, t));
-        t += TREND_24H_BUCKET_MS;
+        t += TREND_8H_BUCKET_MS;
     }
-    EXPECT_EQ(core.getTrend24hCount(), TREND_24H_LEN);
-    EXPECT_TRUE(core.getTrend24hAt(TREND_24H_LEN - 1, slot));
+    EXPECT_EQ(core.getTrend8hCount(), TREND_8H_LEN);
+    EXPECT_TRUE(core.getTrend8hAt(TREND_8H_LEN - 1, slot));
     EXPECT_EQ(slot.co2Ppm, 400 + 99 * 10);
 }
 
@@ -273,8 +267,8 @@ int main() {
     testDynamicTimeout5sAnd30s();
     testFaultRecoveryAndTrendGaps();
     testSleepModeNoFalseStale();
-    testTrendRingWraparound();
-    test24hBucketAggregationAndWraparound();
+    test1hRingWraparound();
+    test8hBucketAggregationAndWraparound();
 
     if (g_failures == 0) {
         printf("[PASS] All 8 env_core replay test suites passed!\n");

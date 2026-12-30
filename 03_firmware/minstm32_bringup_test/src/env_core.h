@@ -5,9 +5,10 @@
 
 namespace env_core {
 
-constexpr uint8_t  TREND_LEN             = 44;
-constexpr uint8_t  TREND_24H_LEN         = 96;          // 24h @ 15 min/bucket (pure SRAM, 0 Flash writes)
-constexpr uint32_t TREND_24H_BUCKET_MS   = 900000UL;    // 15 * 60 * 1000 ms
+constexpr uint8_t  TREND_1H_LEN          = 60;          // 1h @ 1 min/bucket (pure SRAM, 0 Flash writes)
+constexpr uint32_t TREND_1H_BUCKET_MS    = 60000UL;     // 60 * 1000 ms
+constexpr uint8_t  TREND_8H_LEN          = 96;          // 8h @ 5 min/bucket (pure SRAM, 0 Flash writes)
+constexpr uint32_t TREND_8H_BUCKET_MS    = 300000UL;    // 5 * 60 * 1000 ms
 constexpr uint32_t DEFAULT_PERIOD_MS     = 5000UL;
 constexpr uint32_t LOW_POWER_PERIOD_MS   = 30000UL;
 constexpr uint8_t  DEFAULT_ALLOWED_MISS  = 3;
@@ -36,13 +37,26 @@ enum TrendValidBit : uint8_t {
     TREND_VALID_PM  = 0x04,
 };
 
-struct Trend24hSlot {
+struct TrendSlot {
     uint16_t co2Ppm;
     int16_t  tempX10;
     uint16_t humiX10;
     uint16_t pm25Ug;
     uint16_t pm10Ug;
     uint8_t  validMask;
+};
+
+struct BucketAccum {
+    uint32_t startMs;
+    bool     hasAnchor;
+    uint32_t co2Sum;
+    int32_t  tempSum;
+    uint32_t humiSum;
+    uint16_t co2Cnt;
+    uint16_t trhCnt;
+    uint32_t pm25Sum;
+    uint32_t pm10Sum;
+    uint16_t pmCnt;
 };
 
 struct Scd40Sample {
@@ -87,18 +101,15 @@ struct EnvSnapshot {
     uint8_t     allowedMisses;
     bool        demoMode;
 
-    // 44-point live ring buffer (oldest -> newest via helper)
-    uint16_t    co2Trend[TREND_LEN];
-    int16_t     tempTrendX10[TREND_LEN];
-    uint16_t    humiTrendX10[TREND_LEN];
-    uint8_t     trendValid[TREND_LEN];
-    uint8_t     trendHead;  // Next write index
-    uint8_t     trendCount; // Number of valid slots populated (0..TREND_LEN)
+    // 60-point 1-hour ring buffer (1 min/bucket, pure SRAM, zero Flash wear)
+    TrendSlot trend1h[TREND_1H_LEN];
+    uint8_t   trend1hHead;
+    uint8_t   trend1hCount;
 
-    // 96-point 24-hour ring buffer (15 min/bucket, pure SRAM, zero Flash wear)
-    Trend24hSlot trend24h[TREND_24H_LEN];
-    uint8_t      trend24hHead;
-    uint8_t      trend24hCount;
+    // 96-point 8-hour ring buffer (5 min/bucket, pure SRAM, zero Flash wear)
+    TrendSlot trend8h[TREND_8H_LEN];
+    uint8_t   trend8hHead;
+    uint8_t   trend8hCount;
 };
 
 // Sensirion SCD4x CRC-8 (poly=0x31, init=0xFF, no reflect, xorout=0x00)
@@ -142,39 +153,38 @@ public:
     const EnvSnapshot& snapshot() const { return snap_; }
     uint32_t timeoutMs() const { return snap_.periodMs * (uint32_t)snap_.allowedMisses; }
 
-    // Access chronological live trend sample (idx = 0 is oldest, count - 1 is newest).
-    bool getTrendAt(uint8_t idx,
-                    uint16_t& outCo2,
-                    int16_t& outTempX10,
-                    uint16_t& outHumiX10,
-                    uint8_t& outValidMask) const;
+    // Access chronological 1h trend sample (archived buckets + live active bucket).
+    uint8_t getTrend1hCount() const;
+    bool getTrend1hAt(uint8_t idx, TrendSlot& outSlot) const;
 
-    // Access chronological 24h trend sample (archived buckets + live active bucket).
-    uint8_t getTrend24hCount() const;
-    bool getTrend24hAt(uint8_t idx, Trend24hSlot& outSlot) const;
+    // Access chronological 8h trend sample (archived buckets + live active bucket).
+    uint8_t getTrend8hCount() const;
+    bool getTrend8hAt(uint8_t idx, TrendSlot& outSlot) const;
 
 private:
-    void pushTrend(uint16_t co2, int16_t tempX10, uint16_t humiX10, uint8_t validMask, uint32_t nowMs);
-    void advance24hBuckets(uint32_t nowMs);
-    void flush24hBucket();
-    void pushTrend24h(const Trend24hSlot& slot);
+    static void resetAccum(BucketAccum& acc, uint32_t nowMs);
+    static TrendSlot buildSlotFromAccum(const BucketAccum& acc);
+    static void pushSlot(TrendSlot* ring, uint8_t cap, uint8_t& head, uint8_t& count, const TrendSlot& slot);
+    static void advanceBuckets(BucketAccum& acc,
+                               TrendSlot* ring,
+                               uint8_t cap,
+                               uint8_t& head,
+                               uint8_t& count,
+                               uint32_t bucketMs,
+                               uint32_t nowMs);
+    static uint8_t calcSeriesCount(const BucketAccum& acc, uint8_t archivedCount, uint8_t cap);
+    static bool readSeriesAt(const BucketAccum& acc,
+                             const TrendSlot* ring,
+                             uint8_t cap,
+                             uint8_t head,
+                             uint8_t archivedCount,
+                             uint8_t idx,
+                             TrendSlot& outSlot);
     void recordChannelFailure(ChannelMeta& ch);
 
     EnvSnapshot snap_;
-    uint32_t    lastTrendMs_;
-    bool        hasTrendAnchor_;
-
-    // Running accumulator for active 15-minute 24h bucket (zero Flash writes)
-    uint32_t    bucket24hStartMs_;
-    bool        has24hAnchor_;
-    uint32_t    accCo2Sum_;
-    int32_t     accTempSum_;
-    uint32_t    accHumiSum_;
-    uint16_t    accCo2Cnt_;
-    uint16_t    accTrhCnt_;
-    uint32_t    accPm25Sum_;
-    uint32_t    accPm10Sum_;
-    uint16_t    accPmCnt_;
+    BucketAccum acc1h_;
+    BucketAccum acc8h_;
 };
 
 } // namespace env_core
