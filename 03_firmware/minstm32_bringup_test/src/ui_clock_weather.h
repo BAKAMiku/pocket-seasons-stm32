@@ -3,7 +3,8 @@
 #include <stdint.h>
 
 struct WeatherInfo {
-    bool    valid;
+    bool     valid;
+    bool     dateValid;
     uint16_t year;
     uint8_t  month;
     uint8_t  day;

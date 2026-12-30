@@ -28,6 +28,27 @@ void FrameParser::reset() {
     payIdx_ = 0;
     payLen_ = 0;
     crcLo_ = 0;
+    lastByteMs_ = 0;
+    hasLastByteMs_ = false;
+}
+
+void FrameParser::expirePartial(uint32_t nowMs, uint32_t timeoutMs) {
+    if (state_ != WAIT_SOF0 && hasLastByteMs_ &&
+        (uint32_t)(nowMs - lastByteMs_) >= timeoutMs) {
+        reset();
+    }
+}
+
+bool FrameParser::feed(uint8_t byte, Frame& outFrame, uint32_t nowMs) {
+    expirePartial(nowMs, PARTIAL_FRAME_TIMEOUT_MS);
+    bool ok = feed(byte, outFrame);
+    if (state_ != WAIT_SOF0) {
+        lastByteMs_ = nowMs;
+        hasLastByteMs_ = true;
+    } else {
+        hasLastByteMs_ = false;
+    }
+    return ok;
 }
 
 bool FrameParser::feed(uint8_t byte, Frame& outFrame) {
@@ -166,6 +187,91 @@ void sendDevInfo(Stream& port, uint8_t& seq, uint8_t major, uint8_t minor, uint8
         (uint8_t)((height >> 8) & 0xFF),
     };
     sendFrame(port, CMD_DEV_INFO, seq++, payload, sizeof(payload));
+}
+
+bool isValidPcCommandFrame(const Frame& f) {
+    if (f.ver != PROTO_VER || f.len > MAX_PAYLOAD) {
+        return false;
+    }
+    switch (f.cmd) {
+        case CMD_HEARTBEAT:
+            return (f.len == 0 || f.len == 4);
+        case CMD_MEDIA_META:
+            return (f.len >= 3);
+        case CMD_SPECTRUM_FFT:
+            return (f.len == 16);
+        case CMD_DISPLAY_CTRL:
+            return (f.len >= 1);
+        case CMD_SYS_STATS:
+            return (f.len == 24);
+        case CMD_MEDIA_DETAIL:
+            if (f.len < 7) return false;
+            return ((uint32_t)7 + f.payload[3] + f.payload[4] + f.payload[5] + f.payload[6] == f.len);
+        case CMD_RAM_TOP5: {
+            if (f.len < 1) return false;
+            uint8_t cnt = f.payload[0];
+            if (cnt > 5) return false;
+            uint32_t off = 1;
+            for (uint8_t i = 0; i < cnt; i++) {
+                if (off + 5 > f.len) return false;
+                uint8_t nlen = f.payload[off + 4];
+                off += 5U + nlen;
+                if (off > f.len) return false;
+            }
+            return (off == f.len);
+        }
+        case CMD_WEATHER:
+            if (f.len < 14) return false;
+            return ((uint32_t)14 + f.payload[12] + f.payload[13] <= f.len);
+        case CMD_MARKETS:
+        case CMD_MARKETS_1Y: {
+            if (f.len < 1) return false;
+            uint8_t cnt = f.payload[0];
+            if (cnt > 6) return false;
+            return (f.len == (uint16_t)(1U + (uint16_t)cnt * 29U));
+        }
+        case CMD_GET_DIAG:
+            return (f.len <= 1);
+        default:
+            return false;
+    }
+}
+
+SessionDecision SessionState::onFrame(PortId srcPort, const Frame& f, uint32_t nowMs) {
+    SessionDecision dec{ FrameAction::IGNORE, false, false };
+    if (srcPort == PortId::PORT_NONE || !isValidPcCommandFrame(f)) {
+        return dec;
+    }
+
+    // 诊断请求仅原路回复，不建立/接管/延长业务会话
+    if (f.cmd == CMD_GET_DIAG) {
+        dec.action = FrameAction::DIAG_ONLY;
+        return dec;
+    }
+
+    // 已有活动端口时，拒绝另一端口抢占当前会话（需等待原会话超时释放）
+    if (online_ && activePort_ != PortId::PORT_NONE && activePort_ != srcPort) {
+        return dec;
+    }
+
+    bool wasOffline = !online_;
+    online_         = true;
+    activePort_     = srcPort;
+    lastCommMs_     = nowMs;
+
+    dec.action       = FrameAction::ACCEPT_SESSION;
+    dec.becameOnline = wasOffline;
+    dec.sendDevInfo  = wasOffline || (f.cmd == CMD_HEARTBEAT && f.len == 0);
+    return dec;
+}
+
+bool SessionState::checkTimeout(uint32_t nowMs, uint32_t offlineMs) {
+    if (online_ && ((int32_t)(nowMs - lastCommMs_) > (int32_t)offlineMs)) {
+        online_     = false;
+        activePort_ = PortId::PORT_NONE;
+        return true;
+    }
+    return false;
 }
 
 } // namespace ps_proto

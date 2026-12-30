@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -77,37 +78,135 @@ class WeatherSnapshot:
     wind_kmh: int = 0
     city: str = "Local"
     cond: str = "Loading..."
+    last_ok_mono: float = 0.0
+    stale: bool = False
 
 
 class WeatherFeed:
     """后台异步天气采集器（每 600 秒更新，不阻塞主循环）。"""
 
-    def __init__(self, city_override: Optional[str] = None, interval_sec: float = 600.0) -> None:
+    DEFAULT_LAT = 30.67
+    DEFAULT_LON = 104.07
+    DEFAULT_CITY = "Chengdu"
+
+    def __init__(
+        self,
+        city_override: Optional[str] = None,
+        interval_sec: float = 600.0,
+        stale_after_sec: float = 1800.0,
+        clock=time.monotonic,
+        start_worker: bool = True,
+    ) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._city_override = city_override
+        self._city_override = city_override.strip() if city_override else None
         self._interval = max(60.0, interval_sec)
-        self._snap = WeatherSnapshot()
-        self._lat = 30.67
-        self._lon = 104.07
-        self._city = city_override or "Chengdu"
-        threading.Thread(target=self._worker, daemon=True, name="weather-feed").start()
+        self._stale_after_sec = max(60.0, stale_after_sec)
+        self._clock = clock
+        self._snap = WeatherSnapshot(city=(self._city_override or self.DEFAULT_CITY)[:16])
+        self._lat: Optional[float] = None
+        self._lon: Optional[float] = None
+        self._city = (self._city_override or self.DEFAULT_CITY)[:16]
+        self._location_resolved = False
+        self._location_error: Optional[str] = None
+        if start_worker:
+            threading.Thread(target=self._worker, daemon=True, name="weather-feed").start()
 
-    def _detect_location(self) -> None:
+    @staticmethod
+    def _parse_explicit_coords(spec: str) -> Optional[Tuple[str, float, float]]:
+        """支持 'lat,lon' 或 'City@lat,lon' 显式坐标格式。"""
+        label = None
+        coord_part = spec
+        if "@" in spec:
+            left, right = spec.split("@", 1)
+            label = left.strip()[:16]
+            coord_part = right.strip()
+        parts = coord_part.split(",")
+        if len(parts) != 2:
+            return None
+        try:
+            lat = float(parts[0].strip())
+            lon = float(parts[1].strip())
+        except ValueError:
+            return None
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        city_lbl = label or f"{lat:.2f},{lon:.2f}"[:16]
+        return city_lbl, lat, lon
+
+    def _geocode_city(self, city_name: str) -> Optional[Tuple[str, float, float]]:
+        q = urllib.parse.quote(city_name)
+        url = (
+            f"https://geocoding-api.open-meteo.com/v1/search?"
+            f"name={q}&count=1&language=en&format=json"
+        )
+        data = _http_get_json(url, timeout=5.0)
+        results = data.get("results") or []
+        if not results or not isinstance(results[0], dict):
+            return None
+        r0 = results[0]
+        if r0.get("latitude") is None or r0.get("longitude") is None:
+            return None
+        resolved_name = str(r0.get("name") or city_name).strip()[:16]
+        return resolved_name, float(r0["latitude"]), float(r0["longitude"])
+
+    def _detect_location(self) -> bool:
         if self._city_override:
-            self._city = self._city_override
-            return
+            explicit = self._parse_explicit_coords(self._city_override)
+            if explicit is not None:
+                self._city, self._lat, self._lon = explicit
+                self._location_resolved = True
+                self._location_error = None
+                return True
+            try:
+                geo = self._geocode_city(self._city_override)
+                if geo is not None:
+                    self._city, self._lat, self._lon = geo
+                    self._location_resolved = True
+                    self._location_error = None
+                    return True
+            except Exception:
+                pass
+            # 指定城市解析失败：绝不静默回退到默认成都坐标
+            self._city = self._city_override[:16]
+            self._lat = None
+            self._lon = None
+            self._location_resolved = False
+            self._location_error = f"City not found: {self._city}"
+            with self._lock:
+                self._snap = WeatherSnapshot(
+                    valid=False,
+                    city=self._city,
+                    cond="City Err",
+                    last_ok_mono=0.0,
+                    stale=False,
+                )
+            return False
+
         try:
             data = _http_get_json("http://ip-api.com/json/?fields=city,lat,lon", timeout=5.0)
             if data.get("lat") is not None and data.get("lon") is not None:
                 self._lat = float(data["lat"])
                 self._lon = float(data["lon"])
-            if data.get("city"):
-                self._city = str(data["city"]).strip()[:16]
+                if data.get("city"):
+                    self._city = str(data["city"]).strip()[:16]
+                self._location_resolved = True
+                self._location_error = None
+                return True
         except Exception:
             pass
 
+        # 仅在未指定 --city 且 IP 定位失败时，回退到默认成都（标签与坐标一致）
+        self._lat = self.DEFAULT_LAT
+        self._lon = self.DEFAULT_LON
+        self._city = self.DEFAULT_CITY
+        self._location_resolved = True
+        self._location_error = None
+        return True
+
     def _fetch_open_meteo(self) -> Optional[WeatherSnapshot]:
+        if not self._location_resolved or self._lat is None or self._lon is None:
+            return None
         url = (
             f"https://api.open-meteo.com/v1/forecast?"
             f"latitude={self._lat:.4f}&longitude={self._lon:.4f}"
@@ -115,31 +214,61 @@ class WeatherFeed:
             f"&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
         )
         data = _http_get_json(url, timeout=6.0)
-        cur = data.get("current") or {}
-        daily = data.get("daily") or {}
+        if not isinstance(data, dict):
+            return None
+        cur = data.get("current")
+        if not isinstance(cur, dict) or cur.get("temperature_2m") is None:
+            return None
+        daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
         wmo = int(cur.get("weather_code", 0))
         code, cond = _wmo_to_code_and_text(wmo)
-        tmax_list = daily.get("temperature_2m_max") or [cur.get("temperature_2m", 0)]
-        tmin_list = daily.get("temperature_2m_min") or [cur.get("temperature_2m", 0)]
+        temp_val = float(cur["temperature_2m"])
+        feels_raw = cur.get("apparent_temperature")
+        feels_val = float(feels_raw) if feels_raw is not None else temp_val
+        tmax_list = daily.get("temperature_2m_max") or [temp_val]
+        tmin_list = daily.get("temperature_2m_min") or [temp_val]
+        tmax_val = float(tmax_list[0]) if tmax_list[0] is not None else temp_val
+        tmin_val = float(tmin_list[0]) if tmin_list[0] is not None else temp_val
+        hum_raw = cur.get("relative_humidity_2m")
+        wnd_raw = cur.get("wind_speed_10m")
         return WeatherSnapshot(
             valid=True,
             weather_code=code,
-            temp_c=int(round(float(cur.get("temperature_2m", 0)))),
-            feels_c=int(round(float(cur.get("apparent_temperature", cur.get("temperature_2m", 0))))),
-            temp_min_c=int(round(float(tmin_list[0]))),
-            temp_max_c=int(round(float(tmax_list[0]))),
-            humidity=max(0, min(100, int(round(float(cur.get("relative_humidity_2m", 0)))))),
-            wind_kmh=max(0, min(255, int(round(float(cur.get("wind_speed_10m", 0)))))),
+            temp_c=int(round(temp_val)),
+            feels_c=int(round(feels_val)),
+            temp_min_c=int(round(tmin_val)),
+            temp_max_c=int(round(tmax_val)),
+            humidity=max(0, min(100, int(round(float(hum_raw if hum_raw is not None else 0))))),
+            wind_kmh=max(0, min(255, int(round(float(wnd_raw if wnd_raw is not None else 0))))),
             city=self._city,
             cond=cond,
+            last_ok_mono=self._clock(),
+            stale=False,
         )
 
     def _fetch_wttr(self) -> Optional[WeatherSnapshot]:
+        if not self._location_resolved or self._lat is None or self._lon is None:
+            return None
         loc = f"{self._lat:.2f},{self._lon:.2f}"
         data = _http_get_json(f"https://wttr.in/{loc}?format=j1", timeout=7.0)
-        cc = (data.get("current_condition") or [{}])[0]
-        day0 = (data.get("weather") or [{}])[0]
-        desc = ((cc.get("weatherDesc") or [{}])[0].get("value") or "Fair").strip()
+        if not isinstance(data, dict):
+            return None
+        cc_list = data.get("current_condition")
+        if not isinstance(cc_list, list) or not cc_list or not isinstance(cc_list[0], dict):
+            return None
+        cc = cc_list[0]
+        raw_temp = cc.get("temp_C")
+        if raw_temp is None or str(raw_temp).strip() == "":
+            return None
+        temp_val = float(raw_temp)
+        day0_list = data.get("weather")
+        day0 = day0_list[0] if isinstance(day0_list, list) and day0_list and isinstance(day0_list[0], dict) else {}
+        desc_list = cc.get("weatherDesc")
+        desc = (
+            str(desc_list[0].get("value") or "Fair").strip()
+            if isinstance(desc_list, list) and desc_list and isinstance(desc_list[0], dict)
+            else "Fair"
+        )
         low = desc.lower()
         if "thunder" in low or "storm" in low:
             code = 4
@@ -153,38 +282,58 @@ class WeatherFeed:
             code = 1 if "partly" in low else 2
         else:
             code = 0
+        feels_raw = cc.get("FeelsLikeC")
+        tmin_raw = day0.get("mintempC")
+        tmax_raw = day0.get("maxtempC")
         return WeatherSnapshot(
             valid=True,
             weather_code=code,
-            temp_c=int(round(float(cc.get("temp_C", 0)))),
-            feels_c=int(round(float(cc.get("FeelsLikeC", cc.get("temp_C", 0))))),
-            temp_min_c=int(round(float(day0.get("mintempC", cc.get("temp_C", 0))))),
-            temp_max_c=int(round(float(day0.get("maxtempC", cc.get("temp_C", 0))))),
-            humidity=max(0, min(100, int(round(float(cc.get("humidity", 0)))))),
-            wind_kmh=max(0, min(255, int(round(float(cc.get("windspeedKmph", 0)))))),
+            temp_c=int(round(temp_val)),
+            feels_c=int(round(float(feels_raw if feels_raw not in (None, "") else temp_val))),
+            temp_min_c=int(round(float(tmin_raw if tmin_raw not in (None, "") else temp_val))),
+            temp_max_c=int(round(float(tmax_raw if tmax_raw not in (None, "") else temp_val))),
+            humidity=max(0, min(100, int(round(float(cc.get("humidity") or 0))))),
+            wind_kmh=max(0, min(255, int(round(float(cc.get("windspeedKmph") or 0))))),
             city=self._city,
             cond=desc[:16],
+            last_ok_mono=self._clock(),
+            stale=False,
         )
+
+    def poll_once(self) -> Optional[WeatherSnapshot]:
+        if not self._location_resolved:
+            if not self._detect_location():
+                return None
+        snap = None
+        try:
+            snap = self._fetch_wttr()
+        except Exception:
+            snap = None
+        if snap is None:
+            try:
+                snap = self._fetch_open_meteo()
+            except Exception:
+                snap = None
+        if snap is not None and snap.valid:
+            with self._lock:
+                self._snap = snap
+        return snap
 
     def _worker(self) -> None:
         self._detect_location()
         while not self._stop.is_set():
-            snap = None
-            try:
-                snap = self._fetch_wttr()
-            except Exception:
-                try:
-                    snap = self._fetch_open_meteo()
-                except Exception:
-                    snap = None
-            if snap is not None:
-                with self._lock:
-                    self._snap = snap
+            self.poll_once()
             self._stop.wait(self._interval)
 
     def get_snapshot(self) -> WeatherSnapshot:
+        now = self._clock()
         with self._lock:
-            return WeatherSnapshot(**self._snap.__dict__)
+            snap = WeatherSnapshot(**self._snap.__dict__)
+        if snap.valid and snap.last_ok_mono > 0.0 and (now - snap.last_ok_mono) > self._stale_after_sec:
+            snap.valid = False
+            snap.stale = True
+            snap.cond = "Stale"
+        return snap
 
     def close(self) -> None:
         self._stop.set()
@@ -197,6 +346,7 @@ class MarketItem:
     chg_pct_x100: int = 0
     valid: bool = False
     spark: List[int] = field(default_factory=lambda: [50] * 10)
+    last_ok_mono: float = 0.0
 
 
 class MarketFeed:
@@ -204,15 +354,26 @@ class MarketFeed:
 
     SYMBOLS = ("A50", "QQQ", "DJI", "BTC", "ETH", "USDCNY")
 
-    def __init__(self, interval_sec: float = 300.0) -> None:
+    def __init__(
+        self,
+        interval_sec: float = 300.0,
+        day_stale_after_sec: float = 900.0,
+        year_stale_after_sec: float = 7200.0,
+        clock=time.monotonic,
+        start_worker: bool = True,
+    ) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._interval = max(30.0, interval_sec)
+        self._day_stale_after_sec = max(60.0, day_stale_after_sec)
+        self._year_stale_after_sec = max(300.0, year_stale_after_sec)
+        self._clock = clock
         self._items: dict[str, MarketItem] = {sym: MarketItem(symbol=sym) for sym in self.SYMBOLS}
         self._items_1y: dict[str, MarketItem] = {sym: MarketItem(symbol=sym) for sym in self.SYMBOLS}
         self._a50_hist: List[float] = []
         self._last_1y_poll = 0.0
-        threading.Thread(target=self._worker, daemon=True, name="market-feed").start()
+        if start_worker:
+            threading.Thread(target=self._worker, daemon=True, name="market-feed").start()
 
     def _fetch_a50(self) -> Optional[MarketItem]:
         # 优先新浪财经富时中国 A50 实时期货接口（稳定、零断连）
@@ -486,7 +647,8 @@ class MarketFeed:
                     break
                 try:
                     item = fut.result(timeout=8.0)
-                    if item is not None:
+                    if item is not None and item.valid:
+                        item.last_ok_mono = self._clock()
                         with self._lock:
                             self._items_1y[sym] = item
                 except Exception:
@@ -508,13 +670,14 @@ class MarketFeed:
                     break
                 try:
                     item = fut.result(timeout=8.0)
-                    if item is not None:
+                    if item is not None and item.valid:
+                        item.last_ok_mono = self._clock()
                         with self._lock:
                             self._items[sym] = item
                 except Exception:
                     continue
 
-        now_m = time.monotonic()
+        now_m = self._clock()
         with self._lock:
             has_missing_1y = any(not it.valid for it in self._items_1y.values())
         retry_gap = 60.0 if has_missing_1y else 1800.0
@@ -527,21 +690,27 @@ class MarketFeed:
             self._poll_once()
             self._stop.wait(self._interval)
 
-    def get_snapshot(self) -> List[tuple[str, str, int, bool, List[int]]]:
+    def _format_snapshot(
+        self, store: dict[str, MarketItem], stale_after_sec: float
+    ) -> List[tuple[str, str, int, bool, List[int]]]:
+        now = self._clock()
         with self._lock:
             out = []
             for sym in self.SYMBOLS:
-                it = self._items[sym]
-                out.append((it.symbol, it.price_str, it.chg_pct_x100, it.valid, list(it.spark)))
+                it = store[sym]
+                fresh = (
+                    it.valid
+                    and it.last_ok_mono > 0.0
+                    and (now - it.last_ok_mono) <= stale_after_sec
+                )
+                out.append((it.symbol, it.price_str, it.chg_pct_x100, fresh, list(it.spark)))
             return out
 
+    def get_snapshot(self) -> List[tuple[str, str, int, bool, List[int]]]:
+        return self._format_snapshot(self._items, self._day_stale_after_sec)
+
     def get_snapshot_1y(self) -> List[tuple[str, str, int, bool, List[int]]]:
-        with self._lock:
-            out = []
-            for sym in self.SYMBOLS:
-                it = self._items_1y[sym]
-                out.append((it.symbol, it.price_str, it.chg_pct_x100, it.valid, list(it.spark)))
-            return out
+        return self._format_snapshot(self._items_1y, self._year_stale_after_sec)
 
     def close(self) -> None:
         self._stop.set()

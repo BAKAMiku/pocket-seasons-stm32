@@ -339,7 +339,7 @@ void clockWeatherDrawStatic(bool online) {
 
 void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t minute, uint8_t second, uint32_t nowMs) {
     // 首次收到有效月份时，自动匹配当前季节（3-5春, 6-8夏, 9-11秋, 12-2冬）
-    if (!s_seasonAutoSet && w.valid && w.month >= 1 && w.month <= 12) {
+    if (!s_seasonAutoSet && w.dateValid && w.month >= 1 && w.month <= 12) {
         if (w.month >= 3 && w.month <= 5) s_seasonIdx = 0;
         else if (w.month >= 6 && w.month <= 8) s_seasonIdx = 1;
         else if (w.month >= 9 && w.month <= 11) s_seasonIdx = 2;
@@ -369,8 +369,8 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
         drawColon((second % 2) == 0, th.accent);
     }
 
-    // 2. 日期与星期
-    if (w.valid) {
+    // 2. 日期与星期（独立于天气有效位，无天气时照常显示日期）
+    if (w.dateValid) {
         uint16_t dh = (uint16_t)((w.year & 0x3F) << 10) | ((uint16_t)w.month << 5) | w.day;
         if (dh != s_lastDateHash) {
             s_lastDateHash = dh;
@@ -378,21 +378,30 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
             snprintf(buf, sizeof(buf), "%04u-%02u-%02u  %s", (unsigned)w.year, (unsigned)w.month, (unsigned)w.day, wk);
             lcdDrawText(22, 37, buf, COLOR_WHITE, COL_CARD, 1, 18);
         }
+    }
 
-        // 3. 天气文字数据（签名变化才重绘）
-        uint32_t wsig = ((uint32_t)w.weatherCode << 24) ^
-                        ((uint32_t)(uint8_t)w.tempC << 16) ^
-                        ((uint32_t)w.humidity << 8) ^
-                        (uint32_t)w.windKmh ^
-                        ((uint32_t)(uint8_t)w.tempMinC << 4);
-        if (wsig != s_lastWeatherSig) {
-            s_lastWeatherSig = wsig;
-            lcdDrawText(210, 35, w.city[0] ? w.city : "Local", COLOR_WHITE, COL_CARD, 1, 15);
+    // 3. 天气文字数据（FNV-1a 全字段签名，覆盖 valid/code/temp/feels/min/max/hum/wind/city/cond）
+    uint32_t wsig = 2166136261UL;
+    auto mixByte = [&](uint8_t b) { wsig ^= b; wsig *= 16777619UL; };
+    mixByte(w.valid ? 1u : 0u);
+    mixByte(w.weatherCode);
+    mixByte((uint8_t)w.tempC);
+    mixByte((uint8_t)w.feelsC);
+    mixByte((uint8_t)w.tempMinC);
+    mixByte((uint8_t)w.tempMaxC);
+    mixByte(w.humidity);
+    mixByte(w.windKmh);
+    for (uint8_t i = 0; i < sizeof(w.city) && w.city[i]; i++) mixByte((uint8_t)w.city[i]);
+    mixByte(0xFFu);
+    for (uint8_t i = 0; i < sizeof(w.cond) && w.cond[i]; i++) mixByte((uint8_t)w.cond[i]);
 
+    if (wsig != s_lastWeatherSig) {
+        s_lastWeatherSig = wsig;
+        lcdDrawText(210, 35, w.city[0] ? w.city : "Local", COLOR_WHITE, COL_CARD, 1, 15);
+
+        if (w.valid) {
             drawBigTempC(true, w.tempC, th.digitCol, th.accent);
-
             lcdDrawText(210, 140, w.cond[0] ? w.cond : "Fair", th.accent, COL_CARD, 1, 15);
-
             snprintf(buf, sizeof(buf), "H/L: %d/%d", (int)w.tempMaxC, (int)w.tempMinC);
             drawTempLineWithDeg(209, 161, buf, COLOR_WHITE, th.accent);
             snprintf(buf, sizeof(buf), "HUM: %3u%%", (unsigned)w.humidity);
@@ -401,6 +410,13 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
             lcdDrawText(209, 193, buf, COL_MUTED, COL_CARD, 1, 15);
             snprintf(buf, sizeof(buf), "FL : %d", (int)w.feelsC);
             drawTempLineWithDeg(209, 207, buf, COL_MUTED, th.accent);
+        } else {
+            drawBigTempC(false, 0, COLOR_WHITE, th.accent);
+            lcdDrawText(210, 140, w.cond[0] ? w.cond : "Waiting...", COL_MUTED, COL_CARD, 1, 15);
+            drawTempLineWithDeg(209, 161, "H/L: --/--", COL_MUTED, COL_MUTED);
+            lcdDrawText(209, 177, "HUM: --%", COL_MUTED, COL_CARD, 1, 15);
+            lcdDrawText(209, 193, "WND: --kmh", COL_MUTED, COL_CARD, 1, 15);
+            drawTempLineWithDeg(209, 207, "FL : --", COL_MUTED, COL_MUTED);
         }
     }
 

@@ -181,7 +181,9 @@ static void testFaultRecoveryAndTrendGaps() {
     EXPECT_EQ(core.getTrend1hCount(), 3);
 
     EXPECT_TRUE(core.getTrend1hAt(2, slot));
-    EXPECT_EQ(slot.validMask, TREND_VALID_CO2 | TREND_VALID_TRH);
+    EXPECT_EQ(slot.validMask,
+              (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH |
+                        TREND_GAP_BEFORE_CO2 | TREND_GAP_BEFORE_TRH));
     EXPECT_EQ(slot.co2Ppm, 820);
 }
 
@@ -260,6 +262,207 @@ static void test8hBucketAggregationAndWraparound() {
     EXPECT_EQ(slot.co2Ppm, 400 + 99 * 10);
 }
 
+// P2-1-01: Adjacent buckets separated by a stale outage must preserve true averages
+// and carry TREND_GAP_BEFORE_* so UI breaks the line instead of bridging the gap.
+static void testAdjacentBucketGapBreaksLine() {
+    EnvCore core;
+    core.init(0, 5000UL, 3);
+
+    uint8_t f700[9], f900[9];
+    makeScd40Frame(700, 0x6667, 0x5EB9, f700);
+    makeScd40Frame(900, 0x6667, 0x5EB9, f900);
+
+    EXPECT_TRUE(core.ingestScd40Raw(f700, 1000UL));
+    for (uint32_t t = 2000UL; t <= 300000UL; t += 1000UL) {
+        core.tick(t);
+    }
+    EXPECT_EQ(core.snapshot().co2.state, ENV_STALE);
+
+    // 8H adjacent bucket (t = 301000ms = 1000ms + 300000ms)
+    EXPECT_TRUE(core.ingestScd40Raw(f900, 301000UL));
+    EXPECT_EQ(core.getTrend8hCount(), 2);
+
+    TrendSlot s0{}, s1{};
+    EXPECT_TRUE(core.getTrend8hAt(0, s0));
+    EXPECT_TRUE(core.getTrend8hAt(1, s1));
+    EXPECT_EQ(s0.co2Ppm, 700);
+    EXPECT_EQ(s0.validMask, (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH));
+    EXPECT_EQ(s1.co2Ppm, 900);
+    EXPECT_EQ(s1.validMask,
+              (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH |
+                        TREND_GAP_BEFORE_CO2 | TREND_GAP_BEFORE_TRH));
+
+    // 1H: adjacent bucket gap (t=1000 -> tick past 15s -> t=61000)
+    EnvCore core1h;
+    core1h.init(0, 5000UL, 3);
+    EXPECT_TRUE(core1h.ingestScd40Raw(f700, 1000UL));
+    for (uint32_t t = 2000UL; t <= 60000UL; t += 1000UL) {
+        core1h.tick(t);
+    }
+    EXPECT_EQ(core1h.snapshot().co2.state, ENV_STALE);
+    EXPECT_TRUE(core1h.ingestScd40Raw(f900, 61000UL));
+    EXPECT_EQ(core1h.getTrend1hCount(), 2);
+    EXPECT_TRUE(core1h.getTrend1hAt(0, s0));
+    EXPECT_TRUE(core1h.getTrend1hAt(1, s1));
+    EXPECT_EQ(s0.co2Ppm, 700);
+    EXPECT_EQ(s1.co2Ppm, 900);
+    EXPECT_TRUE((s1.validMask & TREND_GAP_BEFORE_CO2) != 0);
+    EXPECT_TRUE((s1.validMask & TREND_GAP_BEFORE_TRH) != 0);
+}
+
+// P2-1-02: Large single-step time jump (cap-1, cap, cap+1, and with remainder)
+// must match step-by-step bucket ticks with zero stale points left behind.
+static void testLargeTimeJumpMatchesSteppedTicks() {
+    uint8_t f800[9], f550[9];
+    makeScd40Frame(800, 0x6667, 0x5EB9, f800);
+    makeScd40Frame(550, 0x6667, 0x5EB9, f550);
+
+    const uint32_t jumps8h[] = { 95UL, 96UL, 97UL };
+    const uint32_t rems[]    = { 0UL, 12345UL };
+
+    for (uint32_t j : jumps8h) {
+        for (uint32_t rem : rems) {
+            EnvCore jumpCore, stepCore;
+            jumpCore.init(0, 5000UL, 3);
+            stepCore.init(0, 5000UL, 3);
+
+            EXPECT_TRUE(jumpCore.ingestScd40Raw(f800, 1000UL));
+            EXPECT_TRUE(stepCore.ingestScd40Raw(f800, 1000UL));
+
+            uint32_t target = 1000UL + j * TREND_8H_BUCKET_MS + rem;
+            jumpCore.tick(target);
+            for (uint32_t s = 1; s <= j; s++) {
+                stepCore.tick(1000UL + s * TREND_8H_BUCKET_MS);
+            }
+            if (rem > 0) {
+                stepCore.tick(target);
+            }
+
+            EXPECT_EQ(jumpCore.getTrend8hCount(), stepCore.getTrend8hCount());
+            uint8_t n = jumpCore.getTrend8hCount();
+            uint8_t validCount = 0;
+            for (uint8_t i = 0; i < n; i++) {
+                TrendSlot a{}, b{};
+                EXPECT_TRUE(jumpCore.getTrend8hAt(i, a));
+                EXPECT_TRUE(stepCore.getTrend8hAt(i, b));
+                EXPECT_EQ(a.validMask, b.validMask);
+                EXPECT_EQ(a.co2Ppm, b.co2Ppm);
+                if (a.validMask != 0) validCount++;
+            }
+            if (j > TREND_8H_LEN) {
+                EXPECT_EQ(validCount, 0);
+            } else {
+                EXPECT_EQ(validCount, 1);
+            }
+
+            // Verify bucket boundary preserved: ingest near end of bucket vs next bucket
+            uint32_t nextBoundary = 1000UL + (j + 1UL) * TREND_8H_BUCKET_MS;
+            EXPECT_TRUE(jumpCore.ingestScd40Raw(f550, nextBoundary - 1000UL));
+            EXPECT_TRUE(stepCore.ingestScd40Raw(f550, nextBoundary - 1000UL));
+            jumpCore.tick(nextBoundary);
+            stepCore.tick(nextBoundary);
+            EXPECT_EQ(jumpCore.getTrend8hCount(), stepCore.getTrend8hCount());
+            TrendSlot lastJ{}, lastS{};
+            EXPECT_TRUE(jumpCore.getTrend8hAt(jumpCore.getTrend8hCount() - 1, lastJ));
+            EXPECT_TRUE(stepCore.getTrend8hAt(stepCore.getTrend8hCount() - 1, lastS));
+            EXPECT_EQ(lastJ.co2Ppm, lastS.co2Ppm);
+            EXPECT_EQ(lastJ.validMask, lastS.validMask);
+        }
+    }
+
+    // Same check for 1H cap+1 (61 buckets + remainder)
+    EnvCore c1h;
+    c1h.init(0, 5000UL, 3);
+    EXPECT_TRUE(c1h.ingestScd40Raw(f800, 1000UL));
+    c1h.tick(1000UL + 61UL * TREND_1H_BUCKET_MS + 7777UL);
+    EXPECT_EQ(c1h.getTrend1hCount(), TREND_1H_LEN);
+    for (uint8_t i = 0; i < TREND_1H_LEN; i++) {
+        TrendSlot s{};
+        EXPECT_TRUE(c1h.getTrend1hAt(i, s));
+        EXPECT_EQ(s.validMask, 0);
+    }
+}
+
+// P2-1-03: 48-hour continuous simulation across 32-bit millis() wraparound
+static void test48hWraparoundRegression() {
+    EnvCore core;
+    uint32_t t0 = 0xFFF00000UL;
+    core.init(t0, 5000UL, 3);
+
+    uint8_t f[9];
+    constexpr uint32_t totalSamples = 48UL * 3600UL / 5UL; // 34,560 samples
+    for (uint32_t i = 0; i < totalSamples; i++) {
+        uint32_t now = t0 + i * 5000UL;
+        uint16_t co2 = (uint16_t)(400U + (i / 60U) * 2U); // monotonically increasing per 5-min bucket
+        makeScd40Frame(co2, 0x6667, 0x5EB9, f);
+        EXPECT_TRUE(core.ingestScd40Raw(f, now));
+
+        if (i % 60U == 0U || i == totalSamples - 1U) {
+            uint8_t cnt8 = core.getTrend8hCount();
+            EXPECT_TRUE(cnt8 >= 1 && cnt8 <= TREND_8H_LEN);
+            uint16_t prevCo2 = 0;
+            for (uint8_t k = 0; k < cnt8; k++) {
+                TrendSlot s{};
+                EXPECT_TRUE(core.getTrend8hAt(k, s));
+                EXPECT_EQ(s.validMask, (uint8_t)(TREND_VALID_CO2 | TREND_VALID_TRH));
+                EXPECT_TRUE(s.co2Ppm >= prevCo2);
+                prevCo2 = s.co2Ppm;
+            }
+            uint8_t cnt1 = core.getTrend1hCount();
+            EXPECT_TRUE(cnt1 >= 1 && cnt1 <= TREND_1H_LEN);
+        }
+    }
+}
+
+// P2-1-04: Negative temp rounding, bad CRC / zero CO2 exclusion, empty bucket,
+// and exact live-vs-archived mean equality.
+static void testNegTempBadSamplesAndArchiveParity() {
+    EnvCore core;
+    core.init(0, 5000UL, 3);
+
+    uint8_t neg1[9], neg2[9], badCrc[9], zeroCo2[9];
+    // -3.5 C (rawT=15541 -> -35), -3.4 C (rawT=15579 -> -34) -> mean = -34.5 -> rounds to -35
+    makeScd40Frame(501, 15541, 29884, neg1);
+    makeScd40Frame(502, 15579, 29885, neg2);
+    makeScd40Frame(999, 0x6667, 0x5EB9, badCrc);
+    badCrc[2] ^= 0xFF;
+    makeScd40Frame(0, 0x6667, 0x5EB9, zeroCo2);
+
+    EXPECT_TRUE(core.ingestScd40Raw(neg1, 1000UL));
+    EXPECT_TRUE(!core.ingestScd40Raw(badCrc, 2000UL));
+    EXPECT_TRUE(!core.ingestScd40Raw(zeroCo2, 3000UL));
+    EXPECT_TRUE(core.ingestScd40Raw(neg2, 4000UL));
+
+    TrendSlot live1h{}, live8h{};
+    EXPECT_TRUE(core.getTrend1hAt(0, live1h));
+    EXPECT_TRUE(core.getTrend8hAt(0, live8h));
+    EXPECT_EQ(live1h.co2Ppm, 502);   // (501+502+1)/2 = 502
+    EXPECT_EQ(live1h.tempX10, -35);  // (-35 + -34 - 1)/2 = -35
+    EXPECT_EQ(live8h.co2Ppm, 502);
+    EXPECT_EQ(live8h.tempX10, -35);
+
+    // Advance past 1 bucket + 1 empty bucket
+    core.tick(1000UL + TREND_1H_BUCKET_MS * 2UL);
+    TrendSlot arch1h{}, empty1h{};
+    EXPECT_TRUE(core.getTrend1hAt(0, arch1h));
+    EXPECT_TRUE(core.getTrend1hAt(1, empty1h));
+    EXPECT_EQ(arch1h.co2Ppm, live1h.co2Ppm);
+    EXPECT_EQ(arch1h.tempX10, live1h.tempX10);
+    EXPECT_EQ(arch1h.humiX10, live1h.humiX10);
+    EXPECT_EQ(arch1h.validMask, live1h.validMask);
+    EXPECT_EQ(empty1h.validMask, 0);
+
+    core.tick(1000UL + TREND_8H_BUCKET_MS * 2UL);
+    TrendSlot arch8h{}, empty8h{};
+    EXPECT_TRUE(core.getTrend8hAt(0, arch8h));
+    EXPECT_TRUE(core.getTrend8hAt(1, empty8h));
+    EXPECT_EQ(arch8h.co2Ppm, live8h.co2Ppm);
+    EXPECT_EQ(arch8h.tempX10, live8h.tempX10);
+    EXPECT_EQ(arch8h.humiX10, live8h.humiX10);
+    EXPECT_EQ(arch8h.validMask, live8h.validMask);
+    EXPECT_EQ(empty8h.validMask, 0);
+}
+
 int main() {
     testCrc8DatasheetVector();
     testDataReadyParsing();
@@ -269,9 +472,13 @@ int main() {
     testSleepModeNoFalseStale();
     test1hRingWraparound();
     test8hBucketAggregationAndWraparound();
+    testAdjacentBucketGapBreaksLine();
+    testLargeTimeJumpMatchesSteppedTicks();
+    test48hWraparoundRegression();
+    testNegTempBadSamplesAndArchiveParity();
 
     if (g_failures == 0) {
-        printf("[PASS] All 8 env_core replay test suites passed!\n");
+        printf("[PASS] All 12 env_core replay test suites passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failures);

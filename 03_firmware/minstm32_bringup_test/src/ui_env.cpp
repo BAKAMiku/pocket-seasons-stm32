@@ -247,6 +247,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
                 prevValid = false;
                 continue;
             }
+            if ((slot.validMask & env_core::TREND_GAP_BEFORE_TRH) != 0) {
+                prevValid = false;
+            }
             int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
             int32_t norm = (((int32_t)slot.humiX10 - minH) * (GH - 8)) / spanH;
             if (norm < 0) norm = 0;
@@ -264,6 +267,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
             if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_TRH) == 0)) {
                 prevValid = false;
                 continue;
+            }
+            if ((slot.validMask & env_core::TREND_GAP_BEFORE_TRH) != 0) {
+                prevValid = false;
             }
             int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
             int32_t norm = (((int32_t)slot.tempX10 - minT) * (GH - 8)) / spanT;
@@ -330,6 +336,9 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_CO2) == 0)) {
             prevValid = false;
             continue;
+        }
+        if ((slot.validMask & env_core::TREND_GAP_BEFORE_CO2) != 0) {
+            prevValid = false;
         }
 
         int32_t v = (int32_t)slot.co2Ppm;

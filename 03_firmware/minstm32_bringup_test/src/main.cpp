@@ -34,7 +34,7 @@
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
 constexpr uint8_t FW_MINOR = 9;
-constexpr uint8_t FW_PATCH = 0;
+constexpr uint8_t FW_PATCH = 3; // fix/gpt-review-opt (P1-1/P1-3/P2-1/P2-3)
 
 constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
 constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
@@ -85,8 +85,9 @@ static Scd40Driver g_scd40;
 static ir_nec::RepeatThrottle g_irVolThrottle;
 static bool     g_irRedLedActive  = false;
 static uint32_t g_irRedLedStartMs = 0;
-static ps_proto::FrameParser g_usbParser;
-static ps_proto::FrameParser g_uartParser;
+static ps_proto::FrameParser  g_usbParser;
+static ps_proto::FrameParser  g_uartParser;
+static ps_proto::SessionState g_session;
 static uint8_t g_txSeq = 0;
 static Stream* g_activePort = nullptr;
 
@@ -168,24 +169,41 @@ static void sendIrPulses(Stream& port) {
     ps_proto::sendFrame(port, ps_proto::CMD_IR_PULSES, g_txSeq++, buf, (uint16_t)(1 + cnt * 2));
 }
 
-static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
-    g_activePort = &srcPort;
-    uint32_t now = millis();
-    bool wasOffline = !g_app.online;
-    g_app.lastCommMs = now;
+static void markRemotePagesDirty() {
+    g_app.statsDirty   = true;
+    g_app.mediaDirty   = true;
+    g_app.weatherDirty = true;
+    g_app.marketsDirty = true;
+    g_app.envDirty     = true;
+}
 
-    if (wasOffline) {
-        g_app.online = true;
-        g_app.statsDirty = true;
-        g_app.mediaDirty = true;
+static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_proto::PortId portId, uint32_t now) {
+    ps_proto::SessionDecision dec = g_session.onFrame(portId, f, now);
+    if (dec.action == ps_proto::FrameAction::IGNORE) {
+        return;
+    }
+    if (dec.action == ps_proto::FrameAction::DIAG_ONLY) {
+        if (f.len >= 1 && f.payload[0] == 2) {
+            sendIrPulses(srcPort);
+        } else {
+            sendIrDiag(srcPort);
+        }
+        return;
+    }
+
+    g_activePort     = &srcPort;
+    g_app.online     = g_session.online();
+    g_app.lastCommMs = g_session.lastCommMs();
+
+    if (dec.becameOnline) {
+        markRemotePagesDirty();
+    }
+    if (dec.sendDevInfo) {
         ps_proto::sendDevInfo(srcPort, g_txSeq, FW_MAJOR, FW_MINOR, FW_PATCH, LCD_W, LCD_H);
     }
 
     switch (f.cmd) {
         case ps_proto::CMD_HEARTBEAT:
-            if (f.len == 0) {
-                ps_proto::sendDevInfo(srcPort, g_txSeq, FW_MAJOR, FW_MINOR, FW_PATCH, LCD_W, LCD_H);
-            }
             break;
 
         case ps_proto::CMD_SYS_STATS:
@@ -265,12 +283,16 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
 
         case ps_proto::CMD_WEATHER:
             if (f.len >= 14) {
-                g_app.weather.valid       = true;
-                g_app.weather.year        = rdU16LE(&f.payload[0]);
-                g_app.weather.month       = f.payload[2];
-                g_app.weather.day         = f.payload[3];
+                uint16_t yr = rdU16LE(&f.payload[0]);
+                uint8_t  mo = f.payload[2];
+                uint8_t  dy = f.payload[3];
+                g_app.weather.dateValid   = (yr >= 2000 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31);
+                g_app.weather.valid       = ((f.payload[5] & 0x80u) == 0u);
+                g_app.weather.year        = yr;
+                g_app.weather.month       = mo;
+                g_app.weather.day         = dy;
                 g_app.weather.weekday     = f.payload[4];
-                g_app.weather.weatherCode = f.payload[5];
+                g_app.weather.weatherCode = (uint8_t)(f.payload[5] & 0x7Fu);
                 g_app.weather.tempC       = (int8_t)f.payload[6];
                 g_app.weather.feelsC      = (int8_t)f.payload[7];
                 g_app.weather.tempMinC    = (int8_t)f.payload[8];
@@ -318,27 +340,20 @@ static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort) {
             }
             break;
 
-        case ps_proto::CMD_GET_DIAG:
-            if (f.len >= 1 && f.payload[0] == 2) {
-                sendIrPulses(srcPort);
-            } else {
-                sendIrDiag(srcPort);
-            }
-            break;
-
         default:
             break;
     }
 }
 
-static void pollTransport(Stream& port, ps_proto::FrameParser& parser) {
+static void pollTransport(Stream& port, ps_proto::FrameParser& parser, ps_proto::PortId portId, uint32_t now) {
+    parser.expirePartial(now);
     ps_proto::Frame frame;
     int budget = 256;
     while (budget-- > 0 && port.available() > 0) {
         int ch = port.read();
         if (ch < 0) break;
-        if (parser.feed((uint8_t)ch, frame)) {
-            handleIncomingFrame(frame, port);
+        if (parser.feed((uint8_t)ch, frame, now)) {
+            handleIncomingFrame(frame, port, portId, now);
         }
     }
 }
@@ -633,9 +648,9 @@ void loop() {
         mcuBarUpdate(mcuStats);
     }
 
-    // 1. 双通道非阻塞解析二进制帧
-    pollTransport(Serial, g_usbParser);
-    pollTransport(Serial1, g_uartParser);
+    // 1. 双通道非阻塞解析二进制帧（含独立残帧超时淘汰）
+    pollTransport(Serial, g_usbParser, ps_proto::PortId::PORT_USB, now);
+    pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, now);
 
     // 1.5 本地环境传感器全页独立后台采集（不依赖 PC 与当前页面）
     if (g_scd40.poll(now)) {
@@ -648,13 +663,14 @@ void loop() {
         handleIrEvent(irEv, now);
     }
 
-    // 2. 在线超时检测（> 10s 无有效 PC 帧自动切 WAIT；刷新 millis() 并防无符号下溢）
+    // 2. 在线超时检测（> 10s 无有效 PC 帧自动释放活动端口、重置解析器并通知所有远端页面）
     now = millis();
-    if (g_app.online && ((int32_t)(now - g_app.lastCommMs) > (int32_t)ps_proto::OFFLINE_MS)) {
+    if (g_session.checkTimeout(now)) {
         g_app.online = false;
-        g_app.statsDirty = true;
-        g_app.mediaDirty = true;
-        g_app.envDirty = true;
+        g_activePort = nullptr;
+        g_usbParser.reset();
+        g_uartParser.reset();
+        markRemotePagesDirty();
     }
 
     // 3. 绿灯每 60 秒闪烁 10ms 代表程序运行（夜间降亮度）；红灯(DS0)平时常灭，收到红外时亮 25ms
