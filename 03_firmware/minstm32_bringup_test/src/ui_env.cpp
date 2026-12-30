@@ -2,7 +2,7 @@
  * 正点原子 MiniSTM32 (320x240 ILI9341) — 页面 6：空气质量监测 (AIR QUALITY: 温湿度 + CO2)
  *
  * 布局（暗色赛博卡片风，局部重绘，零全屏缓冲，三行等高 61px 均分，间隙 4px）：
- *   [0..23]    顶栏：AIR QUALITY (或 DEMO) | 时钟/LOCAL | 传感器状态徽章
+ *   [0..23]    顶栏：AIR QUALITY (或 DEMO) | 时钟/LOCAL | 统一状态图标
  *   [29..89]   主卡：室内温湿度超大双栏读数 (TEMPERATURE / HUMIDITY, scale=3)
  *   [94..154]  中排双卡：左卡 CO2 读数 (w=150, 四级色阶)；右卡 PM2.5 / PM10 预留 (w=150)
  *   [159..219] 底卡：44 点趋势折线图（min:x  max:x，KEY0 切通道）或 P5 I2C 诊断视图（KEY1 切换）
@@ -46,7 +46,6 @@ static TrendChannel s_trendCh     = TREND_TRH;
 static bool         s_trend8h     = false; // false=1H (60x1m), true=8H (96x5m)
 static bool         s_diagMode    = false;
 static bool         s_forceRedraw = true;
-static uint8_t      s_lastState   = 0xFF;
 static bool         s_lastOnline  = false;
 static uint32_t     s_lastSig     = 0;
 
@@ -56,32 +55,6 @@ static uint16_t co2Color(uint16_t ppm, bool valid) {
     if (ppm >= 1500) return COL_ORANGE; // 橙：1500..1999 ppm
     if (ppm >= 1000) return COL_YELLOW; // 黄：1000..1499 ppm
     return COL_MINT;                    // 绿：< 1000 ppm
-}
-
-static void stateBadgeColors(env_core::EnvState st, uint16_t& fg, uint16_t& bg) {
-    switch (st) {
-        case env_core::ENV_OK:
-            fg = COLOR_GREEN; bg = 0x0320; break;
-        case env_core::ENV_FAULT:
-            fg = COL_CORAL;   bg = 0x4842; break;
-        case env_core::ENV_STALE:
-            fg = COL_AMBER;   bg = 0x4100; break;
-        case env_core::ENV_SLEEPING:
-            fg = COL_SKY;     bg = 0x0212; break;
-        default:
-            fg = COL_AMBER;   bg = 0x4100; break;
-    }
-}
-
-// 传感器状态胶囊移至 CO2 卡片右上角 (x=104..151, y=98..109)，顶栏右上角统一显示三图标状态组
-static void drawSensorStateBadge(env_core::EnvState st) {
-    uint16_t fg, bg;
-    stateBadgeColors(st, fg, bg);
-    lcdFillRect(104, 98, 48, 12, bg);
-    lcdDrawRect(104, 98, 48, 12, fg);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%-5s", env_core::stateLabel(st));
-    lcdDrawText(113, 100, buf, fg, bg, 1, 5);
 }
 
 static void drawThinSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col) {
@@ -409,7 +382,6 @@ void envUiInit() {
     s_trend8h     = false;
     s_diagMode    = false;
     s_forceRedraw = true;
-    s_lastState   = 0xFF;
     s_lastOnline  = false;
     s_lastSig     = 0;
 }
@@ -488,7 +460,6 @@ void envUiDrawStatic(bool pcOnline) {
     lcdDrawRect(8, 94, 150, 61, COL_BORDER);
     lcdFillRect(8, 95, 4, 59, COL_MUTED);
     lcdDrawText(22, 100, "CO2", COL_MUTED, COL_CARD, 1, 6);
-    drawSensorStateBadge(env_core::ENV_WAIT);
     lcdDrawText(22, 119, "----", COL_MUTED, COL_CARD, 3, 4);
     lcdDrawText(99, 126, "ppm", COL_MUTED, COL_CARD, 2, 3);
 
@@ -505,7 +476,6 @@ void envUiDrawStatic(bool pcOnline) {
     lcdDrawRect(8, 159, 304, 61, COL_BORDER);
 
     s_forceRedraw = true;
-    s_lastState   = 0xFF;
     s_lastOnline  = pcOnline;
     s_lastSig     = 0;
 }
@@ -540,12 +510,6 @@ void envUiUpdate(const env_core::EnvCore& core,
         return;
     }
     s_lastSig = sig;
-
-    // Sensor status badge inside CO2 card
-    if (s_forceRedraw || s_lastState != (uint8_t)s.co2.state) {
-        drawSensorStateBadge(s.co2.state);
-        s_lastState = (uint8_t)s.co2.state;
-    }
 
     // 1. Main Temp / Humidity card (top)
     bool trhOk = (s.trH.state == env_core::ENV_OK);
