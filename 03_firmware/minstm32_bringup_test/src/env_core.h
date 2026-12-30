@@ -32,9 +32,12 @@ enum EnvSource : uint8_t {
 };
 
 enum TrendValidBit : uint8_t {
-    TREND_VALID_CO2 = 0x01,
-    TREND_VALID_TRH = 0x02,
-    TREND_VALID_PM  = 0x04,
+    TREND_VALID_CO2      = 0x01,
+    TREND_VALID_TRH      = 0x02,
+    TREND_VALID_PM       = 0x04,
+    TREND_GAP_BEFORE_CO2 = 0x10,
+    TREND_GAP_BEFORE_TRH = 0x20,
+    TREND_GAP_BEFORE_PM  = 0x40,
 };
 
 struct TrendSlot {
@@ -49,6 +52,7 @@ struct TrendSlot {
 struct BucketAccum {
     uint32_t startMs;
     bool     hasAnchor;
+    uint8_t  gapBeforeMask;
     uint32_t co2Sum;
     int32_t  tempSum;
     uint32_t humiSum;

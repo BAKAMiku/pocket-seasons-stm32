@@ -67,16 +67,16 @@
 
 ---
 
-## 4. 当前固件、Git 与 PC 伴侣端实况（实机运行 `v2.9.2` / 协议上报 `FW v2.9.0`）
+## 4. 当前固件、Git 与 PC 伴侣端实况（分支 `fix/gpt-review-opt` / 协议上报 `FW v2.9.3`）
 
-> **实机核验记录（2026-12-29）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 对 `3V3` 上拉 `PC11 = 4.7 kΩ` / `PC12 = 4.7 kΩ`、空闲电平 `3.3 V`，`P4` 拔帽后 `RXD/PA9` 与 `TXD/PA10` 彻底隔离（`TBD-03` 通过）；紫色无 LDO **SCD40** 排针背面焊接并接入 `VOUT1 (3.3V/GND)` 与 `P5 (PC11/PC12)` 后上电正常，`0x62` 读数与屏幕刷新正常，塑料袋呼气高浓度测试峰值达 **`8000 ppm`**（阶段 1 / `TBD-02` 实机通过）。此前 2026-12-28 已烧录 8 页 UI 固件（含 P8 俄罗斯方块），主机端单元测试与 `PA1` 红外解码（`F=19, R=12, E=0, GLT=0`）全通过。  
-> **Git / GitHub 状态（2026-12-28）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；当前唯一长期分支 **`main`**（与 `origin/main` 同步），里程碑标签 **`v2.9.1`** 已推送；`feat/tetris`、`feat/cyber-aquarium`、`坦克大战` 均已合入 `main` 并清理。日常遵循 GitHub Flow（新建英文 `feat/`/`fix/` 短命分支 → 实测 → 合回 `main` → 删分支）。
+> **历史实机核验记录（2026-12-29，原 `v2.9.0` 镜像）**：ZT102A 万用表实测供电 `5V = 5.2 V`、`3V3 = 3.25 V`，`P5` 对 `3V3` 上拉 `PC11 = 4.7 kΩ` / `PC12 = 4.7 kΩ`、空闲电平 `3.3 V`，`P4` 拔帽后 `RXD/PA9` 与 `TXD/PA10` 彻底隔离（`TBD-03` 通过）；紫色无 LDO **SCD40** 排针背面焊接并接入 `VOUT1 (3.3V/GND)` 与 `P5 (PC11/PC12)` 后上电正常，`0x62` 读数与屏幕刷新正常，塑料袋呼气高浓度测试峰值达 **`8000 ppm`**（阶段 1 / `TBD-02` 实机通过）。此前 2026-12-28 已烧录 8 页 UI 固件（含 P8 俄罗斯方块），主机端单元测试与 `PA1` 红外解码（`F=19, R=12, E=0, GLT=0`）全通过。  
+> **Git / GitHub 状态（2026-12-30）**：`origin` → `git@github.com:BAKAMiku/pocket-seasons-stm32.git`；主分支 **`main`**（`f28a663`，含 1H/8H 趋势），当前修复分支 **`fix/gpt-review-opt`**（完成评审 P1-1/P1-2/P1-3/P2-1/P2-2/P2-3/P2-4/P2-5 主机修复与验证）。
 
 ### 4.1 STM32 固件工程：`03_firmware/minstm32_bringup_test/`
-- **当前源码与实机版本**：协议 `DEV_INFO` 上报 `FW v2.9.0`；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
-- **本机构建资源实测**（`minstm32_serial`，含 `SERIAL_RX_BUFFER_SIZE=512`、坦克大战与俄罗斯方块）：
-  - **Flash（text + data）**：**`95,076 B`** / 262,144 B（`36.3%`）
-  - **静态 RAM（data + bss）**：**`29,444 B`** / 49,152 B（`59.9%`，剩余 **`19,708 B`** 供栈与堆）
+- **当前源码版本**：协议 `DEV_INFO` 上报 `FW v2.9.3`（与历史 `v2.9.0` 区分；唯一定位仍以 Git 提交 + `.bin` 摘要为准）；**8 页 UI**（当前页序：`PAGE_AQUARIUM=0` / `PAGE_SYSMON=1` / `PAGE_MEDIA=2` / `PAGE_CLOCK=3` / `PAGE_MARKETS=4` / `PAGE_ENV=5` / `PAGE_IR=6` / `PAGE_TETRIS=7`，`PAGE_COUNT=8`，其中 P7 点击进入坦克大战子界面）
+- **本机构建资源实测**（`minstm32_serial`，`2026-12-30` `fix/gpt-review-opt` 分支，含 `SERIAL_RX_BUFFER_SIZE=512`、1H/8H 趋势、会话状态机、坦克大战与俄罗斯方块）：
+  - **Flash（text + data）**：**`98,032 B`** / 262,144 B（`37.4%`）
+  - **静态 RAM（data + bss）**：**`16,620 B`** / 49,152 B（`33.8%`，剩余 **`32,532 B`** 供栈与堆；早期 `29,444 B` 为历史未优化快照）
 - **核心源码模块**：
   - [src/main.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/main.cpp)：8 页主循环调度、按键防抖、触摸事件分发、双串口协议解析、红外/诊断帧处理、SCD40 全页后台采集与 MCU 负载统计（仅在真实渲染/工作帧计入 `mcuBusyUs`）。
   - [src/tetris_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.h) / [src/tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/tetris_core.cpp)：平台无关俄罗斯方块核心引擎（`10×20` 棋盘、7-bag 随机、顺时针旋转 + 踢墙、幽灵落点、360 ms 锁定延迟、110 ms 消行闪白、计分/等级加速），配套 PC 单元测试 [test_host/test_tetris_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_tetris_core.cpp)（4/4 通过）。
@@ -85,12 +85,12 @@
   - [src/ir_receiver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_receiver.h) / [src/ir_receiver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ir_receiver.cpp)：`PA1 / TIM5_CH2` 硬件输入捕获（32 位 `1 us` 合成时间戳防 65.535 ms 溢出截断 + 96 点原始脉冲抓包缓冲）。
   - [src/ui_ir_test.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_ir_test.h) / [src/ui_ir_test.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_ir_test.cpp)：页面 7 — 红外遥控测试页（顶部电池/发射状态横幅、450 ms 实时脉冲灯、未知键 HEX 直显、80 ms 差量刷新；**点击屏幕进入坦克大战**）。
   - [src/ui_tank_battle.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_tank_battle.h) / [src/ui_tank_battle.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_tank_battle.cpp)：P7 子界面 — 经典坦克大战（`240×224` 15×14 网格 3 关循环、3 种敌坦、护盾、爆炸、空地局部擦除 `~1%` CPU；遥控器左旋 90° 横握：`RIGHT→上`、`LEFT→下`、`UP→左`、`DOWN→右`、`BACK`/`8`→开炮、`PLAY`→开始/暂停/重开；`KEY1` 或右下角 `< EXIT` 退出回 P7）。
-  - [src/env_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.h) / [src/env_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.cpp)：平台无关环境采集核心（Sensirion CRC8、SCD40 解析、动态超时、44 点趋势断口队列），配套 PC 回放测试 [test_host/test_env_core_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_env_core_replay.cpp)（7/7 通过）。
-  - [src/soft_i2c.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/soft_i2c.h) / [src/soft_i2c.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/soft_i2c.cpp) & [src/scd40_driver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/scd40_driver.h) / [src/scd40_driver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/scd40_driver.cpp)：P5 (`PC11/PC12`) 开漏软件 I²C 与 SCD40 非阻塞状态机驱动。
-  - [src/ui_env.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.h) / [src/ui_env.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.cpp)：页面 6 — 室内空气监测（CO₂ 大字读数、温湿度、PM 预留位、44 点趋势图与 P5 I²C 诊断浮层）。
+  - [src/env_core.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.h) / [src/env_core.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/env_core.cpp)：平台无关环境采集核心（Sensirion CRC8、SCD40 解析、动态超时、1H 60×1m 与 8H 96×5m 纯 SRAM 趋势桶、跨失效期断线标志与大时间跳变保护），配套 PC 回放测试 [test_host/test_env_core_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_env_core_replay.cpp)（12/12 通过）。
+  - [src/soft_i2c.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/soft_i2c.h) / [src/soft_i2c.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/soft_i2c.cpp) & [src/scd40_driver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/scd40_driver.h) / [src/scd40_driver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/scd40_driver.cpp)：P5 (`PC11/PC12`) 开漏软件 I²C 与 SCD40 非阻塞状态机驱动（含首样本/无新样本限频自动重启测量），配套 PC 驱动回放测试 [test_host/test_scd40_driver_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_scd40_driver_replay.cpp)（3/3 通过）。
+  - [src/ui_env.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.h) / [src/ui_env.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_env.cpp)：页面 6 — 室内空气监测（温湿度、CO₂、PM 预留位、触屏切换 1H/8H 趋势图与 P5 I²C 诊断浮层）。
   - [src/lcd_driver.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/lcd_driver.h) / [src/lcd_driver.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/lcd_driver.cpp)：ILI9341/ST7789/ILI9325 自动识别、5×7 ASCII 字体、`lcdBlitRect()` 高速推屏。
   - [src/touch_xpt2046.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/touch_xpt2046.h) / [src/touch_xpt2046.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/touch_xpt2046.cpp)：XPT2046 电阻触摸采样与坐标映射。
-  - [src/protocol_cdc.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.h) / [src/protocol_cdc.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.cpp)：二进制紧凑帧 + CRC16（支持 `0x01`, `0x05`~`0x0B`, `0x81`, `0x82`, `0x84`, `0x85`；`0x83` 预留给环境上报）。
+  - [src/protocol_cdc.h](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.h) / [src/protocol_cdc.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/protocol_cdc.cpp)：二进制紧凑帧 + CRC16 + 独立残帧超时（500 ms）+ 平台无关会话状态机（支持 `0x01`, `0x05`~`0x0B`, `0x81`, `0x82`, `0x84`, `0x85`；`0x83` 预留给环境上报），配套 PC 回放测试 [test_host/test_session_protocol_replay.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/test_host/test_session_protocol_replay.cpp)（5/5 通过）。
   - [src/ui_mcu_bar.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_mcu_bar.cpp)：底部共享 16 px MCU 资源条。
   - [src/ui_aquarium.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_aquarium.cpp)：页面 1 — 赛博鱼缸（19.3 KB 分带缓冲无闪烁图层，25 FPS 占 CPU ~35%，按键/触屏喂食，海龟-海星互动）。
   - [src/ui_sysmon.cpp](file:///e:/TMP/下载/学习/PCB/03_firmware/minstm32_bringup_test/src/ui_sysmon.cpp)：页面 2 — Windows PC CPU/内存 Top5/网络监控（支持全页后台每 5s 记录 CPU 历史）。
@@ -102,7 +102,7 @@
 - [pc_monitor.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/pc_monitor.py)：主力伴侣程序（1 Hz 推送系统指标与 Top5 进程、变化推送媒体与音量、定时推送天气与行情、响应 `0x81` 反向控音；内置 `DTR=False, RTS=False`）。
 - [read_ir_diag.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/read_ir_diag.py)：命令行红外诊断与抓包工具（`CMD_GET_DIAG 0x0B` → `CMD_IR_DIAG 0x84` / `CMD_IR_PULSES 0x85`，支持 `--watch` 与 `--pulses`）。
 - [data_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/data_feeds.py)：天气与金融行情数据源。
-- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & [test_protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_protocol.py)：二进制帧协议编解码与单元测试（3/3 通过）。
+- [protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/protocol.py) & [test_protocol.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_protocol.py) / [test_handshake.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_handshake.py) / [test_feeds.py](file:///e:/TMP/下载/学习/PCB/04_pc_companion/test_feeds.py)：二进制帧协议编解码与单元测试（10/10 通过）。
 
 ---
 
@@ -126,7 +126,7 @@ Set-Location -LiteralPath 'e:\TMP\下载\学习\PCB\03_firmware\minstm32_bringup
 
 ## 6. 下一步开发待办（对接指导手册阶段 1–4 与板载扩展）
 
-1. **阶段 1（CO₂ 硬件验收）**：已购紫色无 LDO SCD40 模块（板载 `10 kΩ` 上拉，针序 `GND/VDD/SCL/SDA`）与 ZT102A 万用表；到货后复测 `P5` 电压/裸板功耗并接入 `VOUT1 (3.3V)` + `P5 (PC11/PC12)` 完成实机读数与通风对比验收。
+1. **阶段 1（CO₂ 硬件接入与失效恢复实机验收）**：SCD40 基础接入与呼气响应已实机通过（`TBD-02`）；待补做单板复位（传感器保电）与断流恢复切页触摸实机验收（`P1-1-04`），并补测裸板电流。
 2. **板载红外遥控与坦克大战**：✅ 已完成（32 位 `TIM5` 时间戳修复实测 `F=19/R=12/E=0/GLT=0`、P7 电池/键位诊断 UI、`read_ir_diag.py` 抓包工具、P7 点击进入坦克大战，已合入 `main` 并打标签 `v2.9.1`）。
 3. **P8 俄罗斯方块**：✅ 已完成（`PAGE_TETRIS = 7`, `PAGE_COUNT = 8`，`tetris_core` 4/4 主机测试通过，20×10 局部脏矩形低 CPU 渲染，遥控器左旋 90° 横握映射，`COM3` 烧录验证通过并已合入 `main`）。
 4. **阶段 2（Wi-Fi）**：抽出 `pc_monitor.py` 传输层支持局域网 TLS/TCP 连接 ESP32-C3 无线串口桥；实测并增大 STM32 串口接收缓冲应对 603 B 切页突发；按需评估 `0x83` 环境上报。

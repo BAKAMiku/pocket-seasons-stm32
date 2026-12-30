@@ -170,6 +170,14 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
         return false;
     }
 
+    uint32_t limitMs = timeoutMs();
+    bool co2Gap = snap_.co2.everValid &&
+                  (snap_.co2.state != ENV_OK ||
+                   (uint32_t)(nowMs - snap_.co2.lastValidMs) >= limitMs);
+    bool trhGap = snap_.trH.everValid &&
+                  (snap_.trH.state != ENV_OK ||
+                   (uint32_t)(nowMs - snap_.trH.lastValidMs) >= limitMs);
+
     snap_.co2Ppm  = sample.co2Ppm;
     snap_.tempX10 = sample.tempX10;
     snap_.humiX10 = sample.humiX10;
@@ -196,6 +204,12 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
             acc.hasAnchor = true;
         } else {
             advanceBuckets(acc, ring, cap, head, count, bucketMs, nowMs);
+        }
+        if (acc.co2Cnt == 0 && co2Gap) {
+            acc.gapBeforeMask |= TREND_GAP_BEFORE_CO2;
+        }
+        if (acc.trhCnt == 0 && trhGap) {
+            acc.gapBeforeMask |= TREND_GAP_BEFORE_TRH;
         }
         if (acc.co2Cnt < 65000U) {
             acc.co2Sum += sample.co2Ppm;
@@ -248,17 +262,26 @@ TrendSlot EnvCore::buildSlotFromAccum(const BucketAccum& acc) {
     if (acc.co2Cnt > 0) {
         slot.co2Ppm = (uint16_t)((acc.co2Sum + (acc.co2Cnt / 2U)) / acc.co2Cnt);
         slot.validMask |= TREND_VALID_CO2;
+        if (acc.gapBeforeMask & TREND_GAP_BEFORE_CO2) {
+            slot.validMask |= TREND_GAP_BEFORE_CO2;
+        }
     }
     if (acc.trhCnt > 0) {
         int32_t half = (acc.tempSum >= 0) ? (int32_t)(acc.trhCnt / 2U) : -(int32_t)(acc.trhCnt / 2U);
         slot.tempX10 = (int16_t)((acc.tempSum + half) / (int32_t)acc.trhCnt);
         slot.humiX10 = (uint16_t)((acc.humiSum + (acc.trhCnt / 2U)) / acc.trhCnt);
         slot.validMask |= TREND_VALID_TRH;
+        if (acc.gapBeforeMask & TREND_GAP_BEFORE_TRH) {
+            slot.validMask |= TREND_GAP_BEFORE_TRH;
+        }
     }
     if (acc.pmCnt > 0) {
         slot.pm25Ug = (uint16_t)((acc.pm25Sum + (acc.pmCnt / 2U)) / acc.pmCnt);
         slot.pm10Ug = (uint16_t)((acc.pm10Sum + (acc.pmCnt / 2U)) / acc.pmCnt);
         slot.validMask |= TREND_VALID_PM;
+        if (acc.gapBeforeMask & TREND_GAP_BEFORE_PM) {
+            slot.validMask |= TREND_GAP_BEFORE_PM;
+        }
     }
     return slot;
 }
@@ -278,16 +301,28 @@ void EnvCore::advanceBuckets(BucketAccum& acc,
                              uint8_t& count,
                              uint32_t bucketMs,
                              uint32_t nowMs) {
-    uint8_t steps = 0;
-    while ((uint32_t)(nowMs - acc.startMs) >= bucketMs && steps < cap) {
+    if (bucketMs == 0UL || cap == 0U) {
+        return;
+    }
+    uint32_t elapsed = (uint32_t)(nowMs - acc.startMs);
+    uint32_t buckets = elapsed / bucketMs;
+    if (buckets == 0UL) {
+        return;
+    }
+    uint32_t targetStart = acc.startMs + buckets * bucketMs;
+    if (buckets > cap) {
+        memset(ring, 0, sizeof(TrendSlot) * cap);
+        head  = 0;
+        count = cap;
+        resetAccum(acc, targetStart);
+        acc.hasAnchor = true;
+        return;
+    }
+    for (uint32_t step = 0; step < buckets; step++) {
         pushSlot(ring, cap, head, count, buildSlotFromAccum(acc));
         uint32_t nextStart = acc.startMs + bucketMs;
         resetAccum(acc, nextStart);
         acc.hasAnchor = true;
-        steps++;
-    }
-    if ((uint32_t)(nowMs - acc.startMs) >= bucketMs) {
-        acc.startMs = nowMs;
     }
 }
 

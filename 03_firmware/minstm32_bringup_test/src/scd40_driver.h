@@ -22,6 +22,9 @@ public:
     // Returns true when snapshot/state changed and UI should refresh.
     bool poll(uint32_t nowMs);
 
+    // Notify driver of planned sleep mode (skips polling and timeout recovery while sleeping).
+    void setSleeping(bool sleeping, uint32_t nowMs);
+
     const env_core::EnvSnapshot& snapshot() const { return core_.snapshot(); }
     const env_core::EnvCore& core() const { return core_; }
 
@@ -40,12 +43,15 @@ private:
 
     bool sendCmd(uint16_t cmd);
     void enterFaultBackoff(uint32_t nowMs);
+    bool shouldRecoverNoSample(uint32_t nowMs) const;
 
     SoftI2c           i2c_;
     env_core::EnvCore core_;
     DriverState       state_;
     uint32_t          stateTsMs_;
     uint32_t          nextPollMs_;
+    uint32_t          measStartMs_;
+    bool              hasValidSinceStart_;
     uint8_t           lastUiState_;
     uint32_t          lastUiSampleMs_;
     uint32_t          lastUiErrCount_;

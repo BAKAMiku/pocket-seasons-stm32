@@ -188,19 +188,186 @@ class WindowsSmtcReader:
         self._stop.set()
 
 
-def find_target_port(explicit_port: Optional[str]) -> Optional[str]:
+EXPECTED_PROTO_VER = 1
+EXPECTED_LCD_WIDTH = 320
+EXPECTED_LCD_HEIGHT = 240
+HANDSHAKE_TIMEOUT_S = 1.5
+HANDSHAKE_RETRY_S = 0.4
+
+
+def list_candidate_ports(explicit_port: Optional[str]) -> list[str]:
     if explicit_port:
-        return explicit_port
+        return [explicit_port]
     ports = list(list_ports.comports())
+    candidates: list[str] = []
+    seen: set[str] = set()
     for vid in KNOWN_VIDS:
         for p in ports:
-            if p.vid == vid:
-                return p.device
+            if p.vid == vid and p.device not in seen:
+                candidates.append(p.device)
+                seen.add(p.device)
     for p in ports:
         desc = (p.description or "").lower()
-        if "ch340" in desc or "stm32" in desc or "usb serial" in desc:
-            return p.device
-    return None
+        if ("ch340" in desc or "stm32" in desc or "usb serial" in desc) and p.device not in seen:
+            candidates.append(p.device)
+            seen.add(p.device)
+    return candidates
+
+
+def find_target_port(explicit_port: Optional[str]) -> Optional[str]:
+    candidates = list_candidate_ports(explicit_port)
+    return candidates[0] if candidates else None
+
+
+def is_valid_dev_info(info: Optional[DevInfo]) -> bool:
+    if info is None:
+        return False
+    return (
+        info.proto_ver == EXPECTED_PROTO_VER
+        and info.width == EXPECTED_LCD_WIDTH
+        and info.height == EXPECTED_LCD_HEIGHT
+        and info.fw_major >= 1
+    )
+
+
+def perform_handshake(
+    ser: serial.Serial,
+    seq: int,
+    timeout_s: float = HANDSHAKE_TIMEOUT_S,
+    retry_interval_s: float = HANDSHAKE_RETRY_S,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+) -> tuple[Optional[DevInfo], int, FrameParser]:
+    """仅发送空负载探测心跳 0x01，等待合法 0x82 DEV_INFO；期间丢弃所有 0x81 控音事件。"""
+    parser = FrameParser()
+    deadline = clock() + timeout_s
+    next_probe = 0.0
+
+    while True:
+        now = clock()
+        if now >= next_probe:
+            ser.write(build_heartbeat(seq, uptime_ms=None))
+            seq = (seq + 1) & 0xFF
+            next_probe = now + retry_interval_s
+
+        avail = getattr(ser, "in_waiting", 0)
+        if avail > 0:
+            raw = ser.read(avail)
+            for frame in parser.feed(raw):
+                if frame.cmd == Cmd.DEV_INFO:
+                    info = parse_dev_info(frame.payload)
+                    if is_valid_dev_info(info):
+                        return info, seq, parser
+                # 握手完成前丢弃 DEV_EVENT 等业务上报帧，且不缓存在握手后补执行
+
+        if clock() >= deadline:
+            return None, seq, parser
+        sleep_fn(0.01)
+
+
+def open_and_handshake(
+    port_name: str,
+    baud: int,
+    seq: int,
+    serial_factory=serial.Serial,
+    timeout_s: float = HANDSHAKE_TIMEOUT_S,
+    retry_interval_s: float = HANDSHAKE_RETRY_S,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+) -> tuple[Optional[serial.Serial], Optional[DevInfo], int, Optional[FrameParser]]:
+    ser = serial_factory()
+    ser.port = port_name
+    ser.baudrate = baud
+    ser.timeout = 0.02
+    ser.write_timeout = 0.2
+    # 正点原子 CH340 一键下载电路：DTR=False & RTS=False 保持 Q2 截止，绝不误复位
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+
+    try:
+        info, seq, parser = perform_handshake(
+            ser,
+            seq,
+            timeout_s=timeout_s,
+            retry_interval_s=retry_interval_s,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+    except Exception:
+        try:
+            ser.close()
+        except Exception:
+            pass
+        raise
+
+    if info is None:
+        try:
+            ser.close()
+        except Exception:
+            pass
+        return None, None, seq, None
+    return ser, info, seq, parser
+
+
+def select_and_connect_port(
+    explicit_port: Optional[str],
+    baud: int,
+    seq: int,
+    serial_factory=serial.Serial,
+    timeout_s: float = HANDSHAKE_TIMEOUT_S,
+    retry_interval_s: float = HANDSHAKE_RETRY_S,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+) -> tuple[Optional[str], Optional[serial.Serial], Optional[DevInfo], int, Optional[FrameParser]]:
+    candidates = list_candidate_ports(explicit_port)
+    for port_name in candidates:
+        print(f"[PROBE] 正在探测握手 {port_name} @ {baud} ...", flush=True)
+        try:
+            ser, info, seq, parser = open_and_handshake(
+                port_name,
+                baud,
+                seq,
+                serial_factory=serial_factory,
+                timeout_s=timeout_s,
+                retry_interval_s=retry_interval_s,
+                clock=clock,
+                sleep_fn=sleep_fn,
+            )
+        except (serial.SerialException, OSError) as exc:
+            print(f"[WARN]  {port_name} 打开/探测失败 ({exc})", flush=True)
+            continue
+
+        if ser is not None and info is not None and parser is not None:
+            return port_name, ser, info, seq, parser
+
+        if explicit_port:
+            print(
+                f"[ERR]   指定端口 {port_name} 握手超时或 DEV_INFO 校验失败，不切换其他端口。",
+                flush=True,
+            )
+            return None, None, None, seq, None
+        print(f"[SKIP]  {port_name} 未返回合法 0x82 DEV_INFO，关闭并继续探测。", flush=True)
+
+    return None, None, None, seq, None
+
+
+def should_resync_on_dev_info(
+    info: Optional[DevInfo],
+    handshake_info: DevInfo,
+    handshake_time: float,
+    now: float,
+    last_resync_time: float,
+    duplicate_guard_s: float = 2.0,
+) -> bool:
+    """已连接状态下仅对合法 DEV_INFO 判定是否需要补推；紧随握手或重复回报不重复补推。"""
+    if not is_valid_dev_info(info):
+        return False
+    if info == handshake_info and (now - handshake_time) < duplicate_guard_s:
+        return False
+    if (now - last_resync_time) < duplicate_guard_s:
+        return False
+    return True
 
 
 def fmt_bps(bps: float) -> str:
@@ -254,28 +421,22 @@ def run_monitor(args: argparse.Namespace) -> int:
 
     try:
         while True:
-            port_name = find_target_port(args.port)
-            if not port_name:
-                print("[WAIT] 未发现 STM32 串口，2 秒后重试...", flush=True)
+            port_name, ser, dev_info, seq, parser = select_and_connect_port(
+                args.port,
+                args.baud,
+                seq,
+            )
+            if not port_name or ser is None or dev_info is None or parser is None:
+                if args.port:
+                    print(f"[WAIT] 指定端口 {args.port} 未通过握手，2 秒后重试...", flush=True)
+                else:
+                    print("[WAIT] 未发现通过握手的 STM32 设备，2 秒后重试...", flush=True)
                 time.sleep(2.0)
                 continue
 
-            print(f"[CONN] 正在连接 {port_name} @ {args.baud} ...", flush=True)
             try:
-                ser = serial.Serial()
-                ser.port = port_name
-                ser.baudrate = args.baud
-                ser.timeout = 0.02
-                ser.write_timeout = 0.2
-                # 正点原子 CH340 一键下载电路：DTR=False & RTS=False 保持 Q2 截止，绝不误复位
-                ser.dtr = False
-                ser.rts = False
-                ser.open()
-
                 with ser:
-                    parser = FrameParser()
-                    ser.write(build_heartbeat(seq, uptime_ms=None))
-                    seq = (seq + 1) & 0xFF
+                    handshake_ts = time.monotonic()
                     last_media_tuple = None
                     last_media_push = 0.0
                     last_vol_poll = 0.0
@@ -284,11 +445,16 @@ def run_monitor(args: argparse.Namespace) -> int:
                     last_market_push = 0.0
                     last_market_1y_push = 0.0
                     last_slow_sys_poll = 0.0
-                    last_resync_ms = 0.0
+                    last_resync_ms = handshake_ts
                     cached_cpu_mhz = 0
                     cached_top5: list[tuple[str, int]] = []
                     next_sys_push = 0.0
-                    print(f"[OK]   已连接 {port_name}，开始多页实时推送。", flush=True)
+                    print(
+                        f"[OK]   握手成功 {port_name} | "
+                        f"FW v{dev_info.fw_major}.{dev_info.fw_minor}.{dev_info.fw_patch} "
+                        f"| LCD={dev_info.width}x{dev_info.height}，开始多页实时推送。",
+                        flush=True,
+                    )
 
                     while True:
                         t_loop = time.monotonic()
@@ -299,15 +465,16 @@ def run_monitor(args: argparse.Namespace) -> int:
                             for frame in parser.feed(ser.read(ser.in_waiting)):
                                 if frame.cmd == Cmd.DEV_INFO:
                                     info = parse_dev_info(frame.payload)
-                                    if info:
-                                        print(
-                                            f"[DEV_INFO] FW v{info.fw_major}.{info.fw_minor}.{info.fw_patch} "
-                                            f"| LCD={info.width}x{info.height}",
-                                            flush=True,
-                                        )
-                                        # 收到重启/握手回报后立即触发一次全页补推（1s 防抖防重复 DEV_INFO 刷屏）
+                                    if is_valid_dev_info(info):
                                         now_rs = time.monotonic()
-                                        if (now_rs - last_resync_ms) >= 1.0:
+                                        if should_resync_on_dev_info(
+                                            info, dev_info, handshake_ts, now_rs, last_resync_ms
+                                        ):
+                                            print(
+                                                f"[DEV_INFO] FW v{info.fw_major}.{info.fw_minor}.{info.fw_patch} "
+                                                f"| LCD={info.width}x{info.height} (触发全页补推)",
+                                                flush=True,
+                                            )
                                             last_resync_ms = now_rs
                                             next_sys_push = 0.0
                                             last_slow_sys_poll = 0.0
@@ -428,6 +595,7 @@ def run_monitor(args: argparse.Namespace) -> int:
                                     wind_kmh=ws.wind_kmh,
                                     city=ws.city,
                                     cond=ws.cond,
+                                    valid=ws.valid,
                                 )
                             )
                             seq = (seq + 1) & 0xFF

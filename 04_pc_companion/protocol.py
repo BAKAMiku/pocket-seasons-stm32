@@ -258,6 +258,9 @@ def _ascii_bytes(text: str, max_len: int) -> bytes:
     return clean.encode("ascii", errors="replace")[:max_len]
 
 
+WEATHER_FLAG_INVALID = 0x80
+
+
 def build_weather(
     seq: int,
     year: int,
@@ -273,17 +276,19 @@ def build_weather(
     wind_kmh: int,
     city: str,
     cond: str,
+    valid: bool = True,
 ) -> bytes:
-    """打包日期与实时天气帧（CMD_WEATHER = 0x08）。"""
+    """打包日期与实时天气帧（CMD_WEATHER = 0x08）；weather_code bit7=1 表示天气数据无效/过期。"""
     cb = _ascii_bytes(city, 16)
     condb = _ascii_bytes(cond, 16)
+    wcode_byte = (int(weather_code) & 0x7F) | (0 if valid else WEATHER_FLAG_INVALID)
     hdr = struct.pack(
         "<HBBBBbbbbBBBB",
         max(2000, min(2099, int(year))),
         max(1, min(12, int(month))),
         max(1, min(31, int(day))),
         int(weekday) % 7,
-        int(weather_code) & 0xFF,
+        wcode_byte,
         max(-99, min(99, int(temp_c))),
         max(-99, min(99, int(feels_c))),
         max(-99, min(99, int(temp_min_c))),
@@ -329,9 +334,9 @@ def build_markets_1y(
 
 
 def parse_dev_info(payload: bytes) -> Optional[DevInfo]:
-    if len(payload) < 8:
+    if len(payload) != 8:
         return None
-    fw_major, fw_minor, fw_patch, proto_ver, width, height = struct.unpack("<BBBBHH", payload[:8])
+    fw_major, fw_minor, fw_patch, proto_ver, width, height = struct.unpack("<BBBBHH", payload)
     return DevInfo(fw_major, fw_minor, fw_patch, proto_ver, width, height)
 
 

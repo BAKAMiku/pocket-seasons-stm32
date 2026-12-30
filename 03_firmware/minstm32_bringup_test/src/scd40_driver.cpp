@@ -11,6 +11,7 @@ constexpr uint32_t STOP_WAIT_MS            = 550UL;
 constexpr uint32_t CMD_READ_WAIT_MS        = 2UL;
 constexpr uint32_t READY_POLL_INTERVAL_MS  = 1000UL;
 constexpr uint32_t FAULT_RETRY_MS          = 5000UL;
+constexpr uint32_t NO_SAMPLE_GRACE_MS      = 5000UL; // Recover at timeoutMs() + 5 s (20 s for 5 s period)
 } // namespace
 
 Scd40Driver::Scd40Driver()
@@ -19,6 +20,8 @@ Scd40Driver::Scd40Driver()
       state_(ST_BOOT_WAIT),
       stateTsMs_(0),
       nextPollMs_(0),
+      measStartMs_(0),
+      hasValidSinceStart_(false),
       lastUiState_(0xFF),
       lastUiSampleMs_(0),
       lastUiErrCount_(0),
@@ -27,13 +30,39 @@ Scd40Driver::Scd40Driver()
 void Scd40Driver::init(uint32_t nowMs) {
     i2c_.begin();
     core_.init(nowMs, env_core::DEFAULT_PERIOD_MS, env_core::DEFAULT_ALLOWED_MISS);
-    state_           = ST_BOOT_WAIT;
-    stateTsMs_       = nowMs;
-    nextPollMs_      = nowMs + BOOT_WAIT_MS;
-    lastUiState_     = 0xFF;
-    lastUiSampleMs_  = 0;
-    lastUiErrCount_  = 0;
-    lastUiTrendCount_= 0;
+    state_              = ST_BOOT_WAIT;
+    stateTsMs_          = nowMs;
+    nextPollMs_         = nowMs + BOOT_WAIT_MS;
+    measStartMs_        = nowMs;
+    hasValidSinceStart_ = false;
+    lastUiState_        = 0xFF;
+    lastUiSampleMs_     = 0;
+    lastUiErrCount_     = 0;
+    lastUiTrendCount_   = 0;
+}
+
+void Scd40Driver::setSleeping(bool sleeping, uint32_t nowMs) {
+    core_.setScd40Sleeping(sleeping, nowMs);
+    if (!sleeping) {
+        measStartMs_        = nowMs;
+        hasValidSinceStart_ = false;
+        if (state_ == ST_IDLE_POLL || state_ == ST_WAIT_READY_READ || state_ == ST_WAIT_MEAS_READ) {
+            state_      = ST_IDLE_POLL;
+            nextPollMs_ = nowMs + READY_POLL_INTERVAL_MS;
+        }
+    }
+}
+
+bool Scd40Driver::shouldRecoverNoSample(uint32_t nowMs) const {
+    const env_core::EnvSnapshot& s = core_.snapshot();
+    if (s.co2.state == env_core::ENV_SLEEPING) {
+        return false;
+    }
+    uint32_t recoverLimitMs = core_.timeoutMs() + NO_SAMPLE_GRACE_MS;
+    if (!hasValidSinceStart_) {
+        return (uint32_t)(nowMs - measStartMs_) >= recoverLimitMs;
+    }
+    return (uint32_t)(nowMs - s.co2.lastValidMs) >= recoverLimitMs;
 }
 
 bool Scd40Driver::sendCmd(uint16_t cmd) {
@@ -76,6 +105,7 @@ bool Scd40Driver::poll(uint32_t nowMs) {
         (void)core_.ingestScd40Raw(raw, nowMs);
     }
 #else
+    if (core_.snapshot().co2.state != env_core::ENV_SLEEPING) {
     switch (state_) {
         case ST_BOOT_WAIT:
             if ((uint32_t)(nowMs - stateTsMs_) >= BOOT_WAIT_MS) {
@@ -112,9 +142,11 @@ bool Scd40Driver::poll(uint32_t nowMs) {
 
         case ST_START_MEAS:
             if (sendCmd(CMD_START_PERIODIC)) {
-                state_      = ST_IDLE_POLL;
-                stateTsMs_  = nowMs;
-                nextPollMs_ = nowMs + READY_POLL_INTERVAL_MS;
+                state_              = ST_IDLE_POLL;
+                stateTsMs_          = nowMs;
+                measStartMs_        = nowMs;
+                hasValidSinceStart_ = false;
+                nextPollMs_         = nowMs + READY_POLL_INTERVAL_MS;
             } else {
                 core_.reportScd40BusError(nowMs);
                 enterFaultBackoff(nowMs);
@@ -122,6 +154,10 @@ bool Scd40Driver::poll(uint32_t nowMs) {
             break;
 
         case ST_IDLE_POLL:
+            if (shouldRecoverNoSample(nowMs)) {
+                enterFaultBackoff(nowMs);
+                break;
+            }
             if ((int32_t)(nowMs - nextPollMs_) >= 0) {
                 if (sendCmd(CMD_GET_DATA_READY)) {
                     state_     = ST_WAIT_READY_READ;
@@ -171,8 +207,12 @@ bool Scd40Driver::poll(uint32_t nowMs) {
                         }
                     }
                 } else {
-                    state_      = ST_IDLE_POLL;
-                    nextPollMs_ = nowMs + READY_POLL_INTERVAL_MS;
+                    if (shouldRecoverNoSample(nowMs)) {
+                        enterFaultBackoff(nowMs);
+                    } else {
+                        state_      = ST_IDLE_POLL;
+                        nextPollMs_ = nowMs + READY_POLL_INTERVAL_MS;
+                    }
                 }
             }
             break;
@@ -182,11 +222,12 @@ bool Scd40Driver::poll(uint32_t nowMs) {
                 uint8_t measRaw[9] = { 0 };
                 if (!i2c_.readBytes(ADDR_SCD40, measRaw, sizeof(measRaw))) {
                     core_.reportScd40BusError(nowMs);
-                } else {
-                    (void)core_.ingestScd40Raw(measRaw, nowMs);
+                } else if (core_.ingestScd40Raw(measRaw, nowMs)) {
+                    hasValidSinceStart_ = true;
                 }
 
-                if (core_.snapshot().co2.state == env_core::ENV_FAULT) {
+                if (core_.snapshot().co2.state == env_core::ENV_FAULT ||
+                    shouldRecoverNoSample(nowMs)) {
                     enterFaultBackoff(nowMs);
                 } else {
                     state_      = ST_IDLE_POLL;
@@ -201,6 +242,7 @@ bool Scd40Driver::poll(uint32_t nowMs) {
                 state_ = ST_BUS_PROBE;
             }
             break;
+    }
     }
 #endif
 

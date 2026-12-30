@@ -8,8 +8,9 @@ namespace ps_proto {
 constexpr uint8_t  SOF0          = 0xAA;
 constexpr uint8_t  SOF1          = 0x55;
 constexpr uint8_t  PROTO_VER     = 0x01;
-constexpr uint16_t MAX_PAYLOAD   = 256;
-constexpr uint32_t OFFLINE_MS    = 10000;
+constexpr uint16_t MAX_PAYLOAD              = 256;
+constexpr uint32_t OFFLINE_MS               = 10000;
+constexpr uint32_t PARTIAL_FRAME_TIMEOUT_MS = 500;
 
 // 命令字定义（对齐 SSOT §7.2，扩展 0x05 PC 系统监控遥测）
 enum Cmd : uint8_t {
@@ -51,14 +52,19 @@ uint16_t crc16CcittFalse(const uint8_t* data, size_t len);
 
 class FrameParser {
 public:
-    FrameParser() { reset(); }
+    FrameParser() { reset(); rxFrames_ = 0; crcErrors_ = 0; }
     void reset();
+
+    // 若当前停留在半帧状态且距离上一字节已超时，则丢弃残帧恢复 WAIT_SOF0
+    void expirePartial(uint32_t nowMs, uint32_t timeoutMs = PARTIAL_FRAME_TIMEOUT_MS);
 
     // 喂入单字节；当解析到完整且 CRC 校验通过的帧时返回 true，并将结果写入 outFrame
     bool feed(uint8_t byte, Frame& outFrame);
+    bool feed(uint8_t byte, Frame& outFrame, uint32_t nowMs);
 
-    uint32_t rxFrames()  const { return rxFrames_; }
-    uint32_t crcErrors() const { return crcErrors_; }
+    bool     hasPartial() const { return state_ != WAIT_SOF0; }
+    uint32_t rxFrames()   const { return rxFrames_; }
+    uint32_t crcErrors()  const { return crcErrors_; }
 
 private:
     enum State : uint8_t {
@@ -76,9 +82,56 @@ private:
     uint16_t payIdx_;
     uint16_t payLen_;
     uint8_t  crcLo_;
+    uint32_t lastByteMs_;
+    bool     hasLastByteMs_;
     uint8_t  payloadBuf_[MAX_PAYLOAD];
     uint32_t rxFrames_;
     uint32_t crcErrors_;
+};
+
+enum class PortId : uint8_t {
+    PORT_NONE = 0,
+    PORT_USB  = 1,
+    PORT_UART = 2,
+};
+
+enum class FrameAction : uint8_t {
+    IGNORE         = 0,
+    DIAG_ONLY      = 1,
+    ACCEPT_SESSION = 2,
+};
+
+struct SessionDecision {
+    FrameAction action;
+    bool        becameOnline;
+    bool        sendDevInfo;
+};
+
+// 校验命令方向（仅 PC -> 设备）与载荷长度完整性
+bool isValidPcCommandFrame(const Frame& f);
+
+// 平台无关会话状态机：管理活动端口归属、在线超时清理、诊断隔离与单次 DEV_INFO 回复
+class SessionState {
+public:
+    SessionState() : online_(false), activePort_(PortId::PORT_NONE), lastCommMs_(0) {}
+
+    void reset() {
+        online_     = false;
+        activePort_ = PortId::PORT_NONE;
+        lastCommMs_ = 0;
+    }
+
+    SessionDecision onFrame(PortId srcPort, const Frame& f, uint32_t nowMs);
+    bool checkTimeout(uint32_t nowMs, uint32_t offlineMs = OFFLINE_MS);
+
+    bool     online()     const { return online_; }
+    PortId   activePort() const { return activePort_; }
+    uint32_t lastCommMs() const { return lastCommMs_; }
+
+private:
+    bool     online_;
+    PortId   activePort_;
+    uint32_t lastCommMs_;
 };
 
 // 向任意 Arduino Stream（Serial USB CDC 或 Serial1 USART1）发送协议帧

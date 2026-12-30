@@ -62,10 +62,11 @@ static void drawRangeBadge(MarketRange r) {
     s_lastRange = r;
 }
 
-static uint32_t calcQuoteSig(const MarketQuote& q) {
+static uint32_t calcQuoteSig(const MarketQuote& q, bool online) {
     uint32_t h = 2166136261UL;
     auto mix = [&](uint8_t b) { h ^= b; h *= 16777619UL; };
     mix(q.valid ? 1 : 0);
+    mix(online ? 1 : 0);
     mix((uint8_t)(q.chgPctX100 & 0xFF));
     mix((uint8_t)((q.chgPctX100 >> 8) & 0xFF));
     for (uint8_t i = 0; i < 10 && q.priceStr[i]; i++) mix((uint8_t)q.priceStr[i]);
@@ -144,24 +145,32 @@ static void drawCardFrame(uint8_t idx, const char* sym) {
     lcdFillRect(cx + 8, cy + 41, 134, 16, COL_TRACK);
 }
 
-static void drawQuoteCard(uint8_t idx, const MarketQuote& q) {
+static void drawQuoteCard(uint8_t idx, const MarketQuote& q, bool online) {
     uint16_t cx, cy;
     cardOrigin(idx, cx, cy);
 
+    bool staleOffline = q.valid && !online;
     uint16_t fg = COL_FLAT;
     uint16_t bg = COL_FLAT_BG;
-    pickTrendColors(q.chgPctX100, q.valid, fg, bg);
+    if (staleOffline) {
+        fg = COL_AMBER;
+        bg = 0x4100;
+    } else {
+        pickTrendColors(q.chgPctX100, q.valid, fg, bg);
+    }
 
     // 左侧涨跌指示竖条
     lcdFillRect(cx, cy + 1, 3, 59, fg);
 
     // 标的名称
     const char* sym = q.symbol[0] ? q.symbol : DEFAULT_SYMS[idx];
-    lcdDrawText(cx + 8, cy + 5, sym, COLOR_WHITE, COL_CARD, 1, 6);
+    lcdDrawText(cx + 8, cy + 5, sym, staleOffline ? COL_MUTED : COLOR_WHITE, COL_CARD, 1, 6);
 
-    // 右上角涨跌幅胶囊徽章
+    // 右上角涨跌幅胶囊徽章（离线时标记 STALE，避免过期行情冒充实时 LIVE）
     char pctBuf[12];
-    if (q.valid) {
+    if (staleOffline) {
+        snprintf(pctBuf, sizeof(pctBuf), " STALE ");
+    } else if (q.valid) {
         int32_t absVal = (q.chgPctX100 < 0) ? -(int32_t)q.chgPctX100 : (int32_t)q.chgPctX100;
         char sign = (q.chgPctX100 > 0) ? '+' : ((q.chgPctX100 < 0) ? '-' : ' ');
         if (absVal >= 10000) {
@@ -179,7 +188,8 @@ static void drawQuoteCard(uint8_t idx, const MarketQuote& q) {
 
     // 中部大字实时价格 (scale=2)
     const char* pstr = (q.valid && q.priceStr[0]) ? q.priceStr : "--";
-    lcdDrawText(cx + 8, cy + 19, pstr, q.valid ? COLOR_WHITE : COL_MUTED, COL_CARD, 2, 10);
+    uint16_t priceCol = (q.valid && online) ? COLOR_WHITE : COL_MUTED;
+    lcdDrawText(cx + 8, cy + 19, pstr, priceCol, COL_CARD, 2, 10);
 
     // 底部 10 点连续分时折线图 (x=cx+8, y=cy+41, w=134, h=16)
     constexpr int16_t GX = 8;
@@ -196,6 +206,7 @@ static void drawQuoteCard(uint8_t idx, const MarketQuote& q) {
     if (q.valid) {
         int16_t px[SPARK_LEN];
         int16_t py[SPARK_LEN];
+        uint16_t lineCol = staleOffline ? COL_MUTED : fg;
         for (uint8_t i = 0; i < SPARK_LEN; i++) {
             uint8_t v = (q.spark[i] > 100) ? 100 : q.spark[i];
             px[i] = (int16_t)(cx + GX + 4 + (i * (GW - 10)) / (SPARK_LEN - 1));
@@ -203,10 +214,11 @@ static void drawQuoteCard(uint8_t idx, const MarketQuote& q) {
             py[i] = (int16_t)(cy + GY + GH - 4 - ((uint16_t)v * (GH - 6)) / 100);
         }
         for (uint8_t i = 0; i < SPARK_LEN - 1; i++) {
-            drawThickLine(px[i], py[i], px[i + 1], py[i + 1], fg);
+            drawThickLine(px[i], py[i], px[i + 1], py[i + 1], lineCol);
         }
         // 最新终点微高亮圆点
-        lcdFillRect((uint16_t)(px[SPARK_LEN - 1] - 1), (uint16_t)(py[SPARK_LEN - 1] - 1), 3, 3, COLOR_WHITE);
+        lcdFillRect((uint16_t)(px[SPARK_LEN - 1] - 1), (uint16_t)(py[SPARK_LEN - 1] - 1), 3, 3,
+                    staleOffline ? COL_MUTED : COLOR_WHITE);
     }
 }
 
@@ -260,11 +272,11 @@ void marketsUpdate(const MarketBoard& mbDay, const MarketBoard& mb1y, bool onlin
     for (uint8_t i = 0; i < MARKET_COUNT; i++) {
         MarketQuote emptyQ{};
         const MarketQuote& q = (i < cnt) ? mb.items[i] : emptyQ;
-        uint32_t sig = calcQuoteSig(q) ^ ((uint32_t)s_range * 0x9E3779B9UL);
+        uint32_t sig = calcQuoteSig(q, online) ^ ((uint32_t)s_range * 0x9E3779B9UL);
         if (!s_cardDrawn[i] || sig != s_cardSig[i]) {
             s_cardSig[i] = sig;
             s_cardDrawn[i] = true;
-            drawQuoteCard(i, q);
+            drawQuoteCard(i, q, online);
         }
     }
 }
