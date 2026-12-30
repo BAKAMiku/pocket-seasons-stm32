@@ -29,6 +29,7 @@
 #include "ui_markets.h"
 #include "ui_mcu_bar.h"
 #include "ui_media.h"
+#include "ui_status_icons.h"
 #include "ui_sysmon.h"
 #include "ui_tank_battle.h"
 #include "ui_tetris.h"
@@ -94,6 +95,9 @@ static ps_proto::FrameParser  g_uartParser;
 static ps_proto::SessionState g_session;
 static uint8_t g_txSeq = 0;
 static Stream* g_activePort = nullptr;
+static bool     g_wifiConnected    = false;
+static uint32_t g_lastWifiStatusMs = 0;
+constexpr uint32_t WIFI_STATUS_TIMEOUT_MS = 6000UL;
 
 static inline uint16_t rdU16LE(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -235,6 +239,13 @@ static void sendCurrentEnvTelemetry(Stream& port) {
         port, g_txSeq, status, snap.pm25Ug, snap.pm10Ug, snap.co2Ppm, snap.tempX10, snap.humiX10);
 }
 
+static void syncTopStatusIcons() {
+    // App 图标绑定桌面伴侣会话 g_app.online；
+    // Wi-Fi 图标仅绑定 ESP32-C3 上报的独立 Wi-Fi 连接态 g_wifiConnected（与桌面 App 是否在线解耦）；
+    // 电池图标预留（STATUS_BATTERY_RESERVED）。
+    statusIconsSet(g_app.online, g_wifiConnected, STATUS_BATTERY_RESERVED, false);
+}
+
 static void markRemotePagesDirty() {
     g_app.statsDirty   = true;
     g_app.mediaDirty   = true;
@@ -244,6 +255,15 @@ static void markRemotePagesDirty() {
 }
 
 static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_proto::PortId portId, uint32_t now) {
+    // ESP32-C3 无线桥状态帧（0x0D）：仅更新 Wi-Fi 连接态，严禁建立或刷新 PC 桌面伴侣会话
+    if (f.cmd == ps_proto::CMD_BRIDGE_STATUS && f.ver == ps_proto::PROTO_VER && f.len >= 2) {
+        if (f.payload[0] == 1u) {
+            g_wifiConnected    = (f.payload[1] != 0u);
+            g_lastWifiStatusMs = now;
+        }
+        return;
+    }
+
     ps_proto::SessionDecision dec = g_session.onFrame(portId, f, now);
     if (dec.action == ps_proto::FrameAction::IGNORE) {
         return;
@@ -690,6 +710,7 @@ void setup() {
 
     // 默认进入页面 1：赛博鱼缸
     g_app.page = PAGE_AQUARIUM;
+    syncTopStatusIcons();
     aquariumDrawStatic(false);
     mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
     g_app.uiDirtyStatic = false;
@@ -804,6 +825,10 @@ void loop() {
         g_uartParser.reset();
         markRemotePagesDirty();
     }
+    if (g_wifiConnected && ((uint32_t)(now - g_lastWifiStatusMs) > WIFI_STATUS_TIMEOUT_MS)) {
+        g_wifiConnected = false;
+    }
+    syncTopStatusIcons();
 
     // 2.5 在线时每 5 秒上报 1 帧 0x83 CMD_ENV_TELEMETRY 与 0x88 CMD_MCU_STATUS（离线不积压，重连后立即首报）
     static bool     s_envTxInitialized = false;
@@ -1208,6 +1233,10 @@ void loop() {
         uint32_t postDrawMs = millis();
         pollTransport(Serial, g_usbParser, ps_proto::PortId::PORT_USB, postDrawMs);
         pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, postDrawMs);
+        syncTopStatusIcons();
+    }
+    if (g_app.page <= PAGE_ENV && !g_app.uiDirtyStatic) {
+        statusIconsDraw(false);
     }
 
     // 6. 统计单片机自身 CPU 活跃耗时，并每 500ms 刷新底部 MCU 监控图形条

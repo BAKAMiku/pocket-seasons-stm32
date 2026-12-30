@@ -14,6 +14,7 @@
 
 #include "ui_markets.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -75,15 +76,8 @@ static uint32_t calcQuoteSig(const MarketQuote& q, bool online) {
 }
 
 static void drawStatusBadge(bool online) {
-    if (online) {
-        lcdFillRect(248, 5, 64, 14, 0x0320);
-        lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
-        lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
-    } else {
-        lcdFillRect(248, 5, 64, 14, 0x4100);
-        lcdDrawRect(248, 5, 64, 14, COL_AMBER);
-        lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
-    }
+    (void)online;
+    statusIconsDraw(true);
     s_lastOnline = online;
 }
 
@@ -255,8 +249,9 @@ void marketsDrawStatic(bool online) {
 
 void marketsUpdate(const MarketBoard& mbDay, const MarketBoard& mb1y, bool online, uint8_t hour, uint8_t minute, uint8_t second) {
     if (online != s_lastOnline) {
-        drawStatusBadge(online);
+        s_lastOnline = online;
     }
+    statusIconsDraw(false);
     if (s_range != s_lastRange) {
         lcdDrawHLine(0, 24, LCD_W, (s_range == MARKET_RANGE_1Y) ? COL_AMBER : COL_SKY);
         drawRangeBadge(s_range);

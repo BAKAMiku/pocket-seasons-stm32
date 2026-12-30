@@ -11,6 +11,7 @@
 
 #include "ui_env.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -72,14 +73,15 @@ static void stateBadgeColors(env_core::EnvState st, uint16_t& fg, uint16_t& bg) 
     }
 }
 
-static void drawStatusBadge(env_core::EnvState st) {
+// 传感器状态胶囊移至 CO2 卡片右上角 (x=104..151, y=98..109)，顶栏右上角统一显示三图标状态组
+static void drawSensorStateBadge(env_core::EnvState st) {
     uint16_t fg, bg;
     stateBadgeColors(st, fg, bg);
-    lcdFillRect(242, 5, 70, 14, bg);
-    lcdDrawRect(242, 5, 70, 14, fg);
-    char buf[10];
-    snprintf(buf, sizeof(buf), "* %-5s", env_core::stateLabel(st));
-    lcdDrawText(248, 8, buf, fg, bg, 1, 8);
+    lcdFillRect(104, 98, 48, 12, bg);
+    lcdDrawRect(104, 98, 48, 12, fg);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%-5s", env_core::stateLabel(st));
+    lcdDrawText(113, 100, buf, fg, bg, 1, 5);
 }
 
 static void drawThinSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col) {
@@ -468,7 +470,7 @@ void envUiDrawStatic(bool pcOnline) {
     lcdDrawHLine(0, 24, LCD_W, COL_MINT);
     lcdDrawText(8, 8, "AIR QUALITY", COLOR_WHITE, COL_HEADER, 1, 14);
     lcdDrawText(152, 8, pcOnline ? "--:--:--" : "LOCAL   ", COL_MUTED, COL_HEADER, 1, 8);
-    drawStatusBadge(env_core::ENV_WAIT);
+    statusIconsDraw(true);
 
     // Card 1: Main Temp / Humidity (x=8..311, y=29..89, h=61)
     lcdFillRect(8, 29, 304, 61, COL_CARD);
@@ -486,6 +488,7 @@ void envUiDrawStatic(bool pcOnline) {
     lcdDrawRect(8, 94, 150, 61, COL_BORDER);
     lcdFillRect(8, 95, 4, 59, COL_MUTED);
     lcdDrawText(22, 100, "CO2", COL_MUTED, COL_CARD, 1, 6);
+    drawSensorStateBadge(env_core::ENV_WAIT);
     lcdDrawText(22, 119, "----", COL_MUTED, COL_CARD, 3, 4);
     lcdDrawText(99, 126, "ppm", COL_MUTED, COL_CARD, 2, 3);
 
@@ -515,7 +518,7 @@ void envUiUpdate(const env_core::EnvCore& core,
                  uint32_t nowMs) {
     const env_core::EnvSnapshot& s = core.snapshot();
 
-    // Top bar clock / LOCAL indicator
+    // Top bar clock / LOCAL indicator + unified status icons
     if (pcOnline) {
         char tbuf[12];
         snprintf(tbuf, sizeof(tbuf), "%02u:%02u:%02u", (unsigned)hour, (unsigned)minute, (unsigned)second);
@@ -524,6 +527,7 @@ void envUiUpdate(const env_core::EnvCore& core,
         lcdDrawText(152, 8, "LOCAL   ", COL_MINT, COL_HEADER, 1, 8);
     }
     s_lastOnline = pcOnline;
+    statusIconsDraw(false);
 
     if (s_forceRedraw) {
         lcdDrawText(8, 8, s.demoMode ? "AIR DEMO   " : "AIR QUALITY", s.demoMode ? COL_AMBER : COLOR_WHITE, COL_HEADER, 1, 14);
@@ -537,9 +541,9 @@ void envUiUpdate(const env_core::EnvCore& core,
     }
     s_lastSig = sig;
 
-    // Status badge
+    // Sensor status badge inside CO2 card
     if (s_forceRedraw || s_lastState != (uint8_t)s.co2.state) {
-        drawStatusBadge(s.co2.state);
+        drawSensorStateBadge(s.co2.state);
         s_lastState = (uint8_t)s.co2.state;
     }
 

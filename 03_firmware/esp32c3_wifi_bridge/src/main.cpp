@@ -10,6 +10,7 @@
 
 #include <Arduino.h>
 #include <HardwareSerial.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <lwip/sockets.h>
 
@@ -45,6 +46,251 @@ uint32_t g_lastClientRxMs    = 0;
 uint32_t g_sessionRxBytes    = 0;
 uint32_t g_sessionTxBytes    = 0;
 uint32_t g_rejectedClients   = 0;
+uint8_t  g_bridgeStatusSeq   = 0;
+bool     g_lastSentWifiOk    = false;
+bool     g_bridgeStatusSent  = false;
+uint32_t g_lastBridgeTxMs    = 0;
+
+// 动态 Wi-Fi 凭据（NVS 持久化，预留 STM32 触屏配网 CMD_WIFI_CONFIG 0x89）
+Preferences g_prefs;
+char        g_wifiSsid[33]  = {0};
+char        g_wifiPass[65]  = {0};
+bool        g_usingNvsCreds = false;
+
+constexpr uint8_t  PS_SOF0              = 0xAA;
+constexpr uint8_t  PS_SOF1              = 0x55;
+constexpr uint8_t  PS_PROTO_VER         = 0x01;
+constexpr uint8_t  PS_CMD_BRIDGE_STATUS = 0x0D;
+constexpr uint8_t  PS_CMD_WIFI_CONFIG   = 0x89;
+constexpr uint8_t  WIFI_CFG_SET_CONNECT = 0;
+constexpr uint8_t  WIFI_CFG_CLEAR_DEF   = 1;
+constexpr uint8_t  WIFI_CFG_RECONNECT   = 2;
+constexpr uint32_t BRIDGE_STATUS_MS     = 2000UL;
+constexpr uint32_t BRIDGE_QUIET_GAP_MS  = 120UL;
+
+uint16_t psCrc16CcittFalse(const uint8_t* data, size_t len) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (uint8_t b = 0; b < 8; b++) {
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+void loadWifiCredentials() {
+    g_prefs.begin("ps_wifi", true);
+    String savedSsid = g_prefs.getString("ssid", "");
+    String savedPass = g_prefs.getString("pass", "");
+    g_prefs.end();
+
+    if (savedSsid.length() > 0 && savedSsid.length() <= 32 && savedPass.length() <= 64) {
+        strncpy(g_wifiSsid, savedSsid.c_str(), sizeof(g_wifiSsid) - 1);
+        g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+        strncpy(g_wifiPass, savedPass.c_str(), sizeof(g_wifiPass) - 1);
+        g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+        g_usingNvsCreds = true;
+        Serial.printf("[WIFI] Loaded NVS credentials for SSID=%s\n", g_wifiSsid);
+    } else {
+        strncpy(g_wifiSsid, BRIDGE_WIFI_SSID, sizeof(g_wifiSsid) - 1);
+        g_wifiSsid[sizeof(g_wifiSsid) - 1] = '\0';
+        strncpy(g_wifiPass, BRIDGE_WIFI_PASSWORD, sizeof(g_wifiPass) - 1);
+        g_wifiPass[sizeof(g_wifiPass) - 1] = '\0';
+        g_usingNvsCreds = false;
+        Serial.printf("[WIFI] Using compile-time SSID=%s\n", g_wifiSsid);
+    }
+}
+
+void saveWifiCredentialsToNvs(const char* ssid, const char* pass) {
+    g_prefs.begin("ps_wifi", false);
+    g_prefs.putString("ssid", ssid);
+    g_prefs.putString("pass", pass);
+    g_prefs.end();
+}
+
+void clearWifiCredentialsInNvs() {
+    g_prefs.begin("ps_wifi", false);
+    g_prefs.remove("ssid");
+    g_prefs.remove("pass");
+    g_prefs.end();
+}
+
+void triggerWifiReconnect(uint32_t nowMs) {
+    WiFi.disconnect(false, false);
+    g_lastWifiAttemptMs = 0; // 允许立即重连
+    g_bridgeStatusSent  = false; // 触发立即向 STM32 上报状态变化
+    (void)nowMs;
+}
+
+void applyWifiConfigPayload(const uint8_t* payload, uint16_t len, uint32_t nowMs) {
+    if (len < 4 || payload[0] != 1u) return;
+    uint8_t op      = payload[1];
+    uint8_t ssidLen = payload[2];
+    uint8_t passLen = payload[3];
+
+    if (op == WIFI_CFG_SET_CONNECT) {
+        if (ssidLen == 0 || ssidLen > 32 || passLen > 64) return;
+        if ((uint16_t)(4u + ssidLen + passLen) != len) return;
+        memcpy(g_wifiSsid, &payload[4], ssidLen);
+        g_wifiSsid[ssidLen] = '\0';
+        if (passLen > 0) {
+            memcpy(g_wifiPass, &payload[4 + ssidLen], passLen);
+        }
+        g_wifiPass[passLen] = '\0';
+        g_usingNvsCreds = true;
+        saveWifiCredentialsToNvs(g_wifiSsid, g_wifiPass);
+        Serial.printf("[WIFI] Updated SSID via STM32 CMD_WIFI_CONFIG: %s (passLen=%u)\n",
+                      g_wifiSsid, (unsigned)passLen);
+        triggerWifiReconnect(nowMs);
+    } else if (op == WIFI_CFG_CLEAR_DEF) {
+        clearWifiCredentialsInNvs();
+        loadWifiCredentials();
+        Serial.println("[WIFI] Cleared NVS credentials, reverted to default");
+        triggerWifiReconnect(nowMs);
+    } else if (op == WIFI_CFG_RECONNECT) {
+        Serial.println("[WIFI] Reconnect requested via STM32");
+        triggerWifiReconnect(nowMs);
+    }
+}
+
+// 轻量级 STM32->C3 上行帧过滤器：
+// 仅拦截 CMD_WIFI_CONFIG (0x89) 在 C3 本地消费（绝不向 TCP 泄露 Wi-Fi 密码），
+// 其余所有字节/帧（0x81..0x88）原样透传给 PC。
+struct StmUplinkFilter {
+    enum State : uint8_t { IDLE, GOT_AA, GOT_55, GOT_VER, CFG_HDR, CFG_PAY, CFG_CRC0, CFG_CRC1 };
+    State    st       = IDLE;
+    uint8_t  hdr[5]   = {0}; // VER, CMD, SEQ, LEN_LO, LEN_HI
+    uint8_t  hdrIdx   = 0;
+    uint16_t payLen   = 0;
+    uint16_t payIdx   = 0;
+    uint8_t  pay[112] = {0};
+    uint8_t  crcLo    = 0;
+
+    // 喂入 1 字节；若产生了应转发给 TCP 的字节，写入 outBuf 并累加 outLen
+    void feed(uint8_t b, uint8_t* outBuf, size_t outCap, size_t& outLen, uint32_t nowMs) {
+        auto emit = [&](uint8_t v) {
+            if (outBuf && outLen < outCap) outBuf[outLen++] = v;
+        };
+        switch (st) {
+            case IDLE:
+                if (b == PS_SOF0) st = GOT_AA;
+                else emit(b);
+                break;
+            case GOT_AA:
+                if (b == PS_SOF1) st = GOT_55;
+                else {
+                    emit(PS_SOF0);
+                    if (b == PS_SOF0) st = GOT_AA;
+                    else { emit(b); st = IDLE; }
+                }
+                break;
+            case GOT_55:
+                if (b == PS_PROTO_VER) st = GOT_VER;
+                else {
+                    emit(PS_SOF0); emit(PS_SOF1);
+                    if (b == PS_SOF0) st = GOT_AA;
+                    else { emit(b); st = IDLE; }
+                }
+                break;
+            case GOT_VER:
+                if (b == PS_CMD_WIFI_CONFIG) {
+                    hdr[0] = PS_PROTO_VER;
+                    hdr[1] = PS_CMD_WIFI_CONFIG;
+                    hdrIdx = 2;
+                    st = CFG_HDR;
+                } else {
+                    emit(PS_SOF0); emit(PS_SOF1); emit(PS_PROTO_VER); emit(b);
+                    st = IDLE;
+                }
+                break;
+            case CFG_HDR:
+                hdr[hdrIdx++] = b;
+                if (hdrIdx >= 5) {
+                    payLen = (uint16_t)hdr[3] | ((uint16_t)hdr[4] << 8);
+                    if (payLen > sizeof(pay)) {
+                        st = IDLE;
+                    } else {
+                        payIdx = 0;
+                        st = (payLen > 0) ? CFG_PAY : CFG_CRC0;
+                    }
+                }
+                break;
+            case CFG_PAY:
+                pay[payIdx++] = b;
+                if (payIdx >= payLen) st = CFG_CRC0;
+                break;
+            case CFG_CRC0:
+                crcLo = b;
+                st = CFG_CRC1;
+                break;
+            case CFG_CRC1: {
+                uint16_t rxCrc = (uint16_t)crcLo | ((uint16_t)b << 8);
+                uint16_t calc = 0xFFFF;
+                for (uint8_t i = 0; i < 5; i++) {
+                    calc ^= (uint16_t)hdr[i] << 8;
+                    for (uint8_t bit = 0; bit < 8; bit++) {
+                        calc = (calc & 0x8000) ? (uint16_t)((calc << 1) ^ 0x1021) : (uint16_t)(calc << 1);
+                    }
+                }
+                for (uint16_t i = 0; i < payLen; i++) {
+                    calc ^= (uint16_t)pay[i] << 8;
+                    for (uint8_t bit = 0; bit < 8; bit++) {
+                        calc = (calc & 0x8000) ? (uint16_t)((calc << 1) ^ 0x1021) : (uint16_t)(calc << 1);
+                    }
+                }
+                if (calc == rxCrc) {
+                    applyWifiConfigPayload(pay, payLen, nowMs);
+                }
+                st = IDLE;
+                break;
+            }
+        }
+    }
+};
+
+StmUplinkFilter g_uplinkFilter;
+
+// 向 STM32 上报独立 Wi-Fi 状态帧（0x0D，4B 负载），仅在串口下行静默空隙发送，避免插断 PC 帧
+void maybeSendBridgeWifiStatus(uint32_t nowMs, bool clientConnected, bool hasPendingNetData) {
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+    bool changed = (!g_bridgeStatusSent || wifiOk != g_lastSentWifiOk);
+    bool periodic = (g_bridgeStatusSent && (uint32_t)(nowMs - g_lastBridgeTxMs) >= BRIDGE_STATUS_MS);
+    if (!changed && !periodic) {
+        return;
+    }
+    if (clientConnected) {
+        if (hasPendingNetData) return;
+        if ((uint32_t)(nowMs - g_lastClientRxMs) < BRIDGE_QUIET_GAP_MS) return;
+    }
+
+    int8_t rssi = wifiOk ? (int8_t)WiFi.RSSI() : 0;
+    uint8_t flags = (clientConnected ? 0x01u : 0x00u) |
+                    (g_usingNvsCreds ? 0x02u : 0x00u) |
+                    ((!wifiOk && g_wifiSsid[0] != '\0') ? 0x04u : 0x00u);
+
+    uint8_t frame[7 + 4 + 2];
+    frame[0] = PS_SOF0;
+    frame[1] = PS_SOF1;
+    frame[2] = PS_PROTO_VER;
+    frame[3] = PS_CMD_BRIDGE_STATUS;
+    frame[4] = g_bridgeStatusSeq++;
+    frame[5] = 4u;
+    frame[6] = 0u;
+    frame[7] = 1u; // ver
+    frame[8] = wifiOk ? 1u : 0u;
+    frame[9] = (uint8_t)rssi;
+    frame[10] = flags;
+    uint16_t crc = psCrc16CcittFalse(&frame[2], 9);
+    frame[11] = (uint8_t)(crc & 0xFFu);
+    frame[12] = (uint8_t)((crc >> 8) & 0xFFu);
+
+    StmUart.write(frame, sizeof(frame));
+    g_lastUartChunkMs  = nowMs;
+    g_lastBridgeTxMs   = nowMs;
+    g_lastSentWifiOk   = wifiOk;
+    g_bridgeStatusSent = true;
+}
 
 void configureClientSocket(int fd) {
     if (fd < 0) return;
@@ -69,22 +315,29 @@ void connectWifiIfNeeded(uint32_t nowMs) {
     if (WiFi.status() == WL_CONNECTED) {
         return;
     }
+    if (g_wifiSsid[0] == '\0') {
+        return;
+    }
     if (g_lastWifiAttemptMs != 0 && (uint32_t)(nowMs - g_lastWifiAttemptMs) < 15000UL) {
         return;
     }
     g_lastWifiAttemptMs = nowMs;
-    Serial.printf("[WIFI] Connecting to %s ...\n", BRIDGE_WIFI_SSID);
+    Serial.printf("[WIFI] Connecting to %s ...\n", g_wifiSsid);
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(BRIDGE_HOSTNAME);
     WiFi.setSleep(false); // 禁用 Wi-Fi 调制解调器休眠以降低 0x81 控音抖动
-    WiFi.begin(BRIDGE_WIFI_SSID, BRIDGE_WIFI_PASSWORD);
+    WiFi.begin(g_wifiSsid, g_wifiPass);
     // ESP32-C3 SuperMini 陶瓷天线经典硬件适配：默认 20dBm 易因射频反射/供电跌落导致关联失败，降至 8.5dBm
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
 }
 
 void drainStmUartToDiscard() {
+    uint32_t now = millis();
     while (StmUart.available() > 0) {
-        (void)StmUart.read();
+        int ch = StmUart.read();
+        if (ch < 0) break;
+        size_t dummy = 0;
+        g_uplinkFilter.feed((uint8_t)ch, nullptr, 0, dummy, now);
     }
 }
 
@@ -295,15 +548,22 @@ void mtlsPoll() {
         return;
     }
 
-    // 3. 上行：STM32 UART1 -> mTLS（带 2 s 写超时防对端假死卡住主循环）
+    // 3. 上行：STM32 UART1 -> mTLS（带 2 s 写超时防对端假死卡住主循环，本地拦截 0x89 配网帧）
     int avail = StmUart.available();
     if (avail > 0) {
-        size_t toRead  = (size_t)avail > sizeof(buf) ? sizeof(buf) : (size_t)avail;
-        size_t got     = StmUart.readBytes(buf, toRead);
+        uint8_t raw[256];
+        uint8_t fwd[264];
+        size_t toRead = (size_t)avail > sizeof(raw) ? sizeof(raw) : (size_t)avail;
+        size_t got    = StmUart.readBytes(raw, toRead);
+        size_t fwdLen = 0;
+        uint32_t nowMs = millis();
+        for (size_t i = 0; i < got; i++) {
+            g_uplinkFilter.feed(raw[i], fwd, sizeof(fwd), fwdLen, nowMs);
+        }
         size_t sent    = 0;
         uint32_t wStart = millis();
-        while (sent < got) {
-            int w = mbedtls_ssl_write(&g_mtls.ssl, buf + sent, got - sent);
+        while (sent < fwdLen) {
+            int w = mbedtls_ssl_write(&g_mtls.ssl, fwd + sent, fwdLen - sent);
             if (w > 0) {
                 sent += (size_t)w;
                 g_sessionTxBytes += (uint32_t)w;
@@ -343,6 +603,7 @@ void setup() {
     StmUart.setTxBufferSize(1024);
     StmUart.begin(BRIDGE_UART_BAUD, SERIAL_8N1, BRIDGE_UART_RX_PIN, BRIDGE_UART_TX_PIN);
 
+    loadWifiCredentials();
     connectWifiIfNeeded(millis());
 }
 
@@ -360,7 +621,7 @@ void loop() {
                           WiFi.localIP().toString().c_str(), BRIDGE_TCP_PORT, WiFi.RSSI());
         } else {
             Serial.printf("[STAT] WiFi=CONNECTING status=%d ssid=%s\n",
-                          (int)WiFi.status(), BRIDGE_WIFI_SSID);
+                          (int)WiFi.status(), g_wifiSsid);
         }
     }
 
@@ -378,6 +639,7 @@ void loop() {
     }
 
     if (!s_serverStarted) {
+        maybeSendBridgeWifiStatus(now, false, false);
         drainStmUartToDiscard();
         delay(20);
         return;
@@ -396,6 +658,7 @@ void loop() {
                           (unsigned long)g_sessionRxBytes, (unsigned long)g_sessionTxBytes);
         }
 #endif
+        maybeSendBridgeWifiStatus(now, false, false);
         drainStmUartToDiscard();
         delay(20);
         return;
@@ -403,6 +666,7 @@ void loop() {
 
 #if BRIDGE_ENABLE_MTLS
     mtlsPoll();
+    maybeSendBridgeWifiStatus(now, g_mtls.active, false);
 #else
     // 单客户端控制：若已有连接则拒绝新连接
     if (g_server.hasClient()) {
@@ -429,6 +693,7 @@ void loop() {
                           (unsigned long)g_sessionRxBytes, (unsigned long)g_sessionTxBytes,
                           (unsigned long)g_rejectedClients);
         }
+        maybeSendBridgeWifiStatus(now, false, false);
         drainStmUartToDiscard();
         delay(5);
         return;
@@ -454,15 +719,22 @@ void loop() {
             g_sessionRxBytes += (uint32_t)got;
             writeChunkToStmUart(buf, got);
         }
+    } else {
+        maybeSendBridgeWifiStatus(now, true, false);
     }
 
-    // 上行：STM32 UART1 -> TCP（严禁伪造心跳，原样转发 0x82 / 0x81 / 0x84 / 0x85）
+    // 上行：STM32 UART1 -> TCP（本地拦截 0x89 配网帧，其余原样转发 0x81..0x88）
     int uartAvail = StmUart.available();
     if (uartAvail > 0) {
+        uint8_t fwd[264];
         size_t toRead = (size_t)uartAvail > sizeof(buf) ? sizeof(buf) : (size_t)uartAvail;
         size_t got    = StmUart.readBytes(buf, toRead);
-        if (got > 0) {
-            size_t written = g_client.write(buf, got);
+        size_t fwdLen = 0;
+        for (size_t i = 0; i < got; i++) {
+            g_uplinkFilter.feed(buf[i], fwd, sizeof(fwd), fwdLen, now);
+        }
+        if (fwdLen > 0) {
+            size_t written = g_client.write(fwd, fwdLen);
             g_sessionTxBytes += (uint32_t)written;
             if (written == 0) {
                 g_client.stop();

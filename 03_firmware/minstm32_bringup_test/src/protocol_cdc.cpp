@@ -252,6 +252,34 @@ void sendMcuStatus(Stream& port,
     sendFrame(port, CMD_MCU_STATUS, seq++, payload, sizeof(payload));
 }
 
+bool sendWifiConfig(Stream& port,
+                    uint8_t& seq,
+                    WifiConfigOp op,
+                    const char* ssid,
+                    const char* password) {
+    uint8_t ssidLen = 0;
+    uint8_t passLen = 0;
+    if (op == WIFI_CFG_SET_CONNECT) {
+        if (ssid == nullptr) return false;
+        size_t sl = strlen(ssid);
+        size_t pl = (password != nullptr) ? strlen(password) : 0;
+        if (sl == 0 || sl > 32 || pl > 64) return false;
+        ssidLen = static_cast<uint8_t>(sl);
+        passLen = static_cast<uint8_t>(pl);
+    }
+
+    uint8_t payload[4 + 32 + 64];
+    payload[0] = 1u; // ver
+    payload[1] = static_cast<uint8_t>(op);
+    payload[2] = ssidLen;
+    payload[3] = passLen;
+    if (ssidLen > 0) memcpy(&payload[4], ssid, ssidLen);
+    if (passLen > 0) memcpy(&payload[4 + ssidLen], password, passLen);
+
+    sendFrame(port, CMD_WIFI_CONFIG, seq++, payload, static_cast<uint16_t>(4u + ssidLen + passLen));
+    return true;
+}
+
 bool isValidPcCommandFrame(const Frame& f) {
     if (f.ver != PROTO_VER || f.len > MAX_PAYLOAD) {
         return false;
@@ -297,6 +325,8 @@ bool isValidPcCommandFrame(const Frame& f) {
             return (f.len <= 1);
         case CMD_ENV_SYNC:
             return (f.len == 8);
+        case CMD_BRIDGE_STATUS:
+            return (f.len >= 2);
         default:
             return false;
     }

@@ -12,6 +12,7 @@
 
 #include "ui_clock_weather.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -63,19 +64,7 @@ static uint32_t s_lastAnimMs     = 0;
 static uint8_t  s_animFrame      = 0;
 
 static void drawStatusBadgeMode(uint8_t mode) {
-    if (mode == 2) {
-        lcdFillRect(248, 5, 64, 14, 0x0320);
-        lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
-        lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
-    } else if (mode == 1) {
-        lcdFillRect(248, 5, 64, 14, 0x0214);
-        lcdDrawRect(248, 5, 64, 14, COLOR_CYAN);
-        lcdDrawText(256, 8, "* RTC ", COLOR_CYAN, 0x0214, 1, 7);
-    } else {
-        lcdFillRect(248, 5, 64, 14, 0x4100);
-        lcdDrawRect(248, 5, 64, 14, COL_AMBER);
-        lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
-    }
+    statusIconsDraw(true);
     s_lastBadgeMode = mode;
 }
 
@@ -360,8 +349,9 @@ void clockWeatherUpdate(const WeatherInfo& w, bool online, uint8_t hour, uint8_t
 
     uint8_t badgeMode = online ? 2 : (rtcValid ? 1 : 0);
     if (badgeMode != s_lastBadgeMode) {
-        drawStatusBadgeMode(badgeMode);
+        s_lastBadgeMode = badgeMode;
     }
+    statusIconsDraw(false);
 
     // 1. 翻页时钟刷新（仅在小时/分钟/秒实际变化时局部重绘，零闪烁）
     if (hour != s_lastHour) {

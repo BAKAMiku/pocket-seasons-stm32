@@ -15,6 +15,7 @@
 
 #include "ui_aquarium.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -169,15 +170,8 @@ static uint32_t fastRand() {
 }
 
 static void drawStatusBadge(bool online) {
-    if (online) {
-        lcdFillRect(248, 5, 64, 14, 0x0320);
-        lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
-        lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
-    } else {
-        lcdFillRect(248, 5, 64, 14, 0x4100);
-        lcdDrawRect(248, 5, 64, 14, COL_AMBER);
-        lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
-    }
+    (void)online;
+    statusIconsDraw(true);
     s_lastOnline = online;
 }
 
@@ -497,8 +491,9 @@ void aquariumTick(uint32_t nowMs, bool online, uint8_t hour, uint8_t minute, uin
     s_tickCount++;
 
     if (online != s_lastOnline) {
-        drawStatusBadge(online);
+        s_lastOnline = online;
     }
+    statusIconsDraw(false);
     if (second != s_lastSec) {
         s_lastSec = second;
         char tbuf[12];

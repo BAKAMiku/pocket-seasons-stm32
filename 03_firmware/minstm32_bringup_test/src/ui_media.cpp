@@ -5,6 +5,7 @@
 
 #include "ui_media.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -24,15 +25,8 @@ constexpr uint16_t COL_DANGER    = 0xF800;
 static bool s_lastOnline = false;
 
 static void drawStatusBadge(bool online) {
-    if (online) {
-        lcdFillRect(248, 5, 64, 14, 0x0320);
-        lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
-        lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
-    } else {
-        lcdFillRect(248, 5, 64, 14, 0x4100);
-        lcdDrawRect(248, 5, 64, 14, COL_AMBER);
-        lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
-    }
+    (void)online;
+    statusIconsDraw(true);
     s_lastOnline = online;
 }
 
@@ -92,8 +86,9 @@ void mediaUiUpdate(const MediaDetail& m, bool online) {
 
     // 1. 顶栏状态与时间
     if (online != s_lastOnline) {
-        drawStatusBadge(online);
+        s_lastOnline = online;
     }
+    statusIconsDraw(false);
     snprintf(buf, sizeof(buf), "%02u:%02u:%02u", (unsigned)m.hour, (unsigned)m.minute, (unsigned)m.second);
     lcdDrawText(152, 8, buf, online ? COLOR_CYAN : COL_MUTED, COL_HEADER, 1, 8);
 

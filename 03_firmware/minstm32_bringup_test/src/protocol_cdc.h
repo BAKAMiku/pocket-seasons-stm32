@@ -26,6 +26,7 @@ enum Cmd : uint8_t {
     CMD_MARKETS_1Y   = 0x0A, // PC -> 设备（6 标的年线金融行情：代码/价格/近1年涨跌幅/10点年线）
     CMD_GET_DIAG      = 0x0B, // PC -> 设备（按需查询当前设备/红外/RTC 诊断快照）
     CMD_ENV_SYNC      = 0x0C, // PC -> 设备（8B 停等离线环境补传控制：BEGIN/PULL/ACK/ABORT）
+    CMD_BRIDGE_STATUS = 0x0D, // ESP32-C3 -> STM32（4B 无线桥 Wi-Fi 连接态，不刷新 PC 在线会话）
     CMD_DEV_EVENT     = 0x81, // 设备 -> PC
     CMD_DEV_INFO      = 0x82, // 设备 -> PC
     CMD_ENV_TELEMETRY = 0x83, // 设备 -> PC（12B 环境遥测：PM / CO2 / 温湿度 + 有效位掩码）
@@ -34,6 +35,13 @@ enum Cmd : uint8_t {
     CMD_RTC_DIAG      = 0x86, // 设备 -> PC（板载 LSE/LSI RTC 寄存器与走时诊断快照，24B）
     CMD_ENV_BACKLOG   = 0x87, // 设备 -> PC（停等补传响应帧：12B 头 + N*18B 记录，N <= 11）
     CMD_MCU_STATUS    = 0x88, // 设备 -> PC（16B STM32 单片机运行状态：CPU/RAM/Flash/页面/RTC/缓存/运行时长）
+    CMD_WIFI_CONFIG   = 0x89, // STM32 -> ESP32-C3（预留触屏配网：ver/op/ssidLen/passLen + SSID + PASS，C3 本地消费不透传 PC）
+};
+
+enum WifiConfigOp : uint8_t {
+    WIFI_CFG_SET_CONNECT   = 0, // 写入 NVS 并立即用新 SSID/密码重连
+    WIFI_CFG_CLEAR_DEFAULT = 1, // 清除 NVS 恢复编译期默认凭据
+    WIFI_CFG_RECONNECT     = 2, // 触发立即重连
 };
 
 // 设备上报事件类型（SSOT §7.2）
@@ -168,5 +176,11 @@ void sendMcuStatus(Stream& port,
                    uint16_t hotCount,
                    uint16_t coldCount,
                    uint32_t uptimeSec);
+// 预留：向 ESP32-C3 发送触屏输入的 Wi-Fi SSID 与密码（通过 Serial1 发送，C3 存入 NVS 并重连）
+bool sendWifiConfig(Stream& port,
+                    uint8_t& seq,
+                    WifiConfigOp op,
+                    const char* ssid = nullptr,
+                    const char* password = nullptr);
 
 } // namespace ps_proto

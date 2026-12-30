@@ -14,6 +14,7 @@
 
 #include "ui_sysmon.h"
 #include "lcd_driver.h"
+#include "ui_status_icons.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -117,15 +118,8 @@ static uint8_t speedToBarPct(uint32_t bps) {
 }
 
 static void drawStatusBadge(bool online) {
-    if (online) {
-        lcdFillRect(248, 5, 64, 14, 0x0320); // 深绿底
-        lcdDrawRect(248, 5, 64, 14, COLOR_GREEN);
-        lcdDrawText(256, 8, "* LIVE", COLOR_GREEN, 0x0320, 1, 7);
-    } else {
-        lcdFillRect(248, 5, 64, 14, 0x4100); // 深琥珀底
-        lcdDrawRect(248, 5, 64, 14, COL_AMBER);
-        lcdDrawText(256, 8, "* WAIT", COL_AMBER, 0x4100, 1, 7);
-    }
+    (void)online;
+    statusIconsDraw(true);
     s_lastOnline = online;
 }
 
@@ -261,8 +255,9 @@ void sysmonUpdate(const SysStats& s, bool online, uint8_t themeIdx) {
 
     // 1. 顶栏时间与在线状态
     if (online != s_lastOnline) {
-        drawStatusBadge(online);
+        s_lastOnline = online;
     }
+    statusIconsDraw(false);
     snprintf(buf, sizeof(buf), "%02u:%02u:%02u", (unsigned)s.hour, (unsigned)s.minute, (unsigned)s.second);
     lcdDrawText(152, 8, buf, online ? COLOR_CYAN : COL_MUTED, COL_HEADER, 1, 8);
 
