@@ -13,5 +13,5 @@ uint8_t mcuMeasureRamPct();
 uint8_t mcuMeasureFlashPct();
 
 // 绘制底部共享 MCU 监控条（y=224..239）
-void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount);
+void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount, bool debugMode = false);
 void mcuBarUpdate(const McuStats& s);

@@ -207,9 +207,9 @@ void irTestDrawStatic(bool pcOnline) {
     // 1. 顶栏 (0..23)
     lcdFillRect(0, 0, LCD_W, 24, COL_HEADER);
     lcdDrawHLine(0, 24, LCD_W, COL_BORDER);
-    lcdDrawText(10, 8, "IR TEST", COLOR_CYAN, COL_HEADER, 1, 10);
-    lcdDrawText(60, 8, "PA1/TIM5", COL_MUTED, COL_HEADER, 1, 10);
-    lcdDrawText(116, 8, "| TAP:TANK", COL_AMBER, COL_HEADER, 1, 12);
+    lcdDrawText(10, 8, "DEBUG IR", COLOR_CYAN, COL_HEADER, 1, 10);
+    lcdDrawText(64, 8, "PA1/TIM5", COL_MUTED, COL_HEADER, 1, 10);
+    lcdDrawText(118, 8, "| K1 5S:EXIT", COL_AMBER, COL_HEADER, 1, 14);
     drawModeBadge(s_captureMode);
 
     // 2. 遥控器电量/发射状态横幅边框 (y=28..55)

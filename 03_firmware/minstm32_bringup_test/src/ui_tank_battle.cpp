@@ -473,12 +473,12 @@ static void drawHudStatic() {
     lcdDrawText(HUD_X + 6, 157, "PLAY:GO",   COL_MINT,  COL_HUD_BG, 1, 11);
     lcdDrawText(HUD_X + 6, 167, "DIR:MOVE",  COLOR_WHITE, COL_HUD_BG, 1, 11);
     lcdDrawText(HUD_X + 6, 177, "BCK/8:FR",  COLOR_YELLOW, COL_HUD_BG, 1, 11);
-    lcdDrawText(HUD_X + 6, 187, "K1:EXIT",   COL_MUTED, COL_HUD_BG, 1, 11);
+    lcdDrawText(HUD_X + 6, 187, "K0:GO K1:R", COL_MUTED, COL_HUD_BG, 1, 11);
 
-    // 右下角触控 EXIT 按钮 (x=246..313, y=200..218)
+    // 右下角触控 RESTART 按钮 (x=246..313, y=200..218)
     lcdFillRect(HUD_X + 6, 200, 68, 18, COL_HUD_CARD);
-    lcdDrawRect(HUD_X + 6, 200, 68, 18, COL_CORAL);
-    lcdDrawText(HUD_X + 18, 205, "< EXIT", COL_CORAL, COL_HUD_CARD, 1, 8);
+    lcdDrawRect(HUD_X + 6, 200, 68, 18, COLOR_CYAN);
+    lcdDrawText(HUD_X + 18, 205, "RESTART", COLOR_CYAN, COL_HUD_CARD, 1, 8);
 }
 
 static void drawHudDynamic() {
@@ -980,12 +980,16 @@ void tankBattleDrawStatic() {
         drawTankSprite(s_player, true, 0);
         drawOverlayBanner("TANK BATTLE", "PRESS [PLAY] TO START", "DIR:MOVE  BACK:FIRE", COLOR_YELLOW);
     } else if (s_state == GS_PAUSED) {
-        drawOverlayBanner("PAUSED", "PRESS [PLAY] RESUME", "KEY1 / EXIT TO QUIT", COLOR_CYAN);
+        drawOverlayBanner("PAUSED", "PRESS [PLAY] RESUME", "K1:RESET  WK_UP:PAGE", COLOR_CYAN);
     } else if (s_state == GS_STAGE_CLEAR) {
         drawOverlayBanner("STAGE CLEAR!", "WELL DONE COMMANDER", "PRESS [PLAY] NEXT", COL_MINT);
     } else if (s_state == GS_GAMEOVER) {
-        drawOverlayBanner("GAME OVER", "PRESS [PLAY] RETRY", "KEY1 / EXIT TO QUIT", COL_CORAL);
+        drawOverlayBanner("GAME OVER", "PRESS [PLAY] RETRY", "K1:RESET  WK_UP:PAGE", COL_CORAL);
     }
+}
+
+bool tankBattleHandlesNavKeys() {
+    return s_state == GS_PLAYING;
 }
 
 bool tankBattleTick(uint32_t nowMs) {
@@ -1057,34 +1061,43 @@ void tankBattleOnIr(const ir_nec::IrEvent& ev, uint32_t nowMs) {
     if (ev.isRepeat) return;
 
     if (ev.key == ir_nec::KEY_PLAY) {
-        if (s_state == GS_TITLE || s_state == GS_GAMEOVER) {
-            startNewGame(nowMs);
-        } else if (s_state == GS_PLAYING) {
-            s_state = GS_PAUSED;
-            s_moveHoldUntil = 0;
-            drawOverlayBanner("PAUSED", "PRESS [PLAY] RESUME", "KEY1 / EXIT TO QUIT", COLOR_CYAN);
-        } else if (s_state == GS_PAUSED) {
-            s_state = GS_PLAYING;
-            s_lastTickMs = nowMs;
-            drawFullField();
-            s_player.wasAlive = false;
-            for (uint8_t i = 0; i < MAX_ENEMIES; i++) s_enemies[i].wasAlive = false;
-            for (uint8_t i = 0; i < MAX_BULLETS; i++) s_bullets[i].wasActive = false;
-            renderFrame(nowMs);
-        } else if (s_state == GS_STAGE_CLEAR) {
-            s_state = GS_PLAYING;
-            loadStage((uint8_t)(s_stage + 1U), nowMs);
-            drawFullField();
-            drawHudDynamic();
-            s_hudDirty = false;
-        }
+        tankBattleOnBoardKey0(nowMs);
+    }
+}
+
+void tankBattleOnBoardKey0(uint32_t nowMs) {
+    if (s_state == GS_TITLE || s_state == GS_GAMEOVER) {
+        startNewGame(nowMs);
+    } else if (s_state == GS_PLAYING) {
+        s_state = GS_PAUSED;
+        s_moveHoldUntil = 0;
+        drawOverlayBanner("PAUSED", "PRESS [PLAY] RESUME", "K1:RESET  WK_UP:PAGE", COLOR_CYAN);
+    } else if (s_state == GS_PAUSED) {
+        s_state = GS_PLAYING;
+        s_lastTickMs = nowMs;
+        drawFullField();
+        s_player.wasAlive = false;
+        for (uint8_t i = 0; i < MAX_ENEMIES; i++) s_enemies[i].wasAlive = false;
+        for (uint8_t i = 0; i < MAX_BULLETS; i++) s_bullets[i].wasActive = false;
+        renderFrame(nowMs);
+    } else if (s_state == GS_STAGE_CLEAR) {
+        s_state = GS_PLAYING;
+        loadStage((uint8_t)(s_stage + 1U), nowMs);
+        drawFullField();
+        drawHudDynamic();
+        s_hudDirty = false;
     }
 }
 
 bool tankBattleOnTouch(int16_t x, int16_t y, uint32_t nowMs) {
-    (void)nowMs;
-    // 点击右下角 EXIT 区域退出回 P7 红外测试页
+    // 点击右下角 RESTART 区域重新开始
     if (x >= (int16_t)HUD_X && y >= 192) {
+        startNewGame(nowMs);
+        return true;
+    }
+    // 非进行态点击战场区域开始/继续/下一关
+    if (x < (int16_t)HUD_X && s_state != GS_PLAYING) {
+        tankBattleOnBoardKey0(nowMs);
         return true;
     }
     return false;

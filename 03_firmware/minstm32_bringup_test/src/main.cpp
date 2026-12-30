@@ -53,7 +53,7 @@ enum UiPage : uint8_t {
     PAGE_CLOCK    = 3, // 页面 4：桌面四季 · 复古翻页时钟 + 实时天气
     PAGE_MARKETS  = 4, // 页面 5：全球金融行情看板（A50/QQQ/DJI/BTC/ETH/USDCNY）
     PAGE_ENV      = 5, // 页面 6：室内空气监测（SCD40 CO2 + 温湿度，独立于 PC 运行）
-    PAGE_IR       = 6, // 页面 7：红外遥控测试页（PA1 / TIM5_CH2 NEC 码值与按键显示）
+    PAGE_TANK     = 6, // 页面 7：坦克大战（原红外调试页隐藏，长按 KEY1 5 秒进入/退出调试模式）
     PAGE_TETRIS   = 7, // 页面 8：俄罗斯方块（NEC 红外遥控 + 局部脏矩形低 CPU 渲染）
     PAGE_COUNT    = 8
 };
@@ -79,7 +79,7 @@ struct AppState {
 
     bool        envDirty      = false;
     bool        irDirty       = false;
-    bool        irGameActive  = false;
+    bool        debugMode     = false;
     bool        uiDirtyStatic = true;
     bool        hasPcTime     = false;
 };
@@ -103,6 +103,8 @@ constexpr uint32_t WIFI_STATUS_TIMEOUT_MS = 6000UL;
 constexpr uint32_t SLEEP_IDLE_TIMEOUT_MS = 15UL * 60UL * 1000UL;
 constexpr uint8_t  SLEEP_BACKLIGHT_PCT   = 1U;
 constexpr uint8_t  AWAKE_BACKLIGHT_PCT   = 100U;
+// 长按 KEY1 (PA15) 5 秒进入/退出隐藏调试模式（原红外遥控调试界面）
+constexpr uint32_t KEY1_DEBUG_HOLD_MS    = 5000UL;
 
 static bool     g_sleepActive        = false;
 static uint32_t g_lastUserActivityMs = 0;
@@ -520,13 +522,35 @@ static void pollTransport(Stream& port, ps_proto::FrameParser& parser, ps_proto:
     }
 }
 
+static void setDebugMode(bool enable, uint32_t now) {
+    if (g_app.debugMode == enable) return;
+    g_app.debugMode = enable;
+    envUiSetDiagMode(enable);
+    if (!enable && g_app.page == PAGE_TANK) {
+        tankBattleEnter(now);
+    }
+    g_app.uiDirtyStatic = true;
+    g_app.statsDirty    = true;
+    g_app.mediaDirty    = true;
+    g_app.weatherDirty  = true;
+    g_app.marketsDirty  = true;
+    g_app.envDirty      = true;
+    g_app.irDirty       = true;
+    touchReset(now);
+}
+
 static void switchToPage(UiPage nextPage, uint32_t now) {
     if (nextPage >= PAGE_COUNT) return;
     if (g_app.page == PAGE_TETRIS && nextPage != PAGE_TETRIS) {
         tetrisOnLeavePage();
     }
+    if (nextPage == PAGE_TANK && !g_app.debugMode && g_app.page != PAGE_TANK) {
+        tankBattleEnter(now);
+    }
+    if (nextPage == PAGE_ENV) {
+        envUiSetDiagMode(g_app.debugMode);
+    }
     g_app.page          = nextPage;
-    g_app.irGameActive  = false;
     g_app.uiDirtyStatic = true;
     g_app.statsDirty    = true;
     g_app.mediaDirty    = true;
@@ -579,18 +603,12 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
         return;
     }
 
-    // 页面 7 处于坦克大战游戏模式时，所有遥控器按键交由游戏处理
-    if (g_app.page == PAGE_IR && g_app.irGameActive) {
-        tankBattleOnIr(ev, now);
+    // 页面 7 处于调试模式且为 CAPTURE 测试态时，拦截所有红外键仅在 LCD 上展示
+    if (g_app.page == PAGE_TANK && g_app.debugMode && irTestIsCaptureMode()) {
         return;
     }
 
-    // 页面 7 处于 CAPTURE 测试模式时，拦截所有红外键仅在 LCD 上展示
-    if (g_app.page == PAGE_IR && irTestIsCaptureMode()) {
-        return;
-    }
-
-    // 电源与音量键在非坦克大战/非 CAPTURE 页面全局生效
+    // 电源与音量键在非 CAPTURE 模式下全局生效
     if (ev.key == ir_nec::KEY_POWER) {
         if (!ev.isRepeat) {
             lcdSetBacklight(!lcdIsBacklightOn());
@@ -604,7 +622,7 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
         return;
     }
 
-    // 数字键 1..7 直接切页（P8 俄罗斯方块下 KEY_8 用于硬降；其他页 KEY_8 切往 P8）
+    // 数字键 1..7 直接切页（P7 坦克大战进行中与 P8 俄罗斯方块下 KEY_8 归游戏使用；其他状态 KEY_8 切往 P8）
     if (!ev.isRepeat) {
         switch (ev.key) {
             case ir_nec::KEY_1: switchToPage(PAGE_AQUARIUM, now); return;
@@ -613,9 +631,10 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             case ir_nec::KEY_4: switchToPage(PAGE_CLOCK,    now); return;
             case ir_nec::KEY_5: switchToPage(PAGE_MARKETS,  now); return;
             case ir_nec::KEY_6: switchToPage(PAGE_ENV,      now); return;
-            case ir_nec::KEY_7: switchToPage(PAGE_IR,       now); return;
+            case ir_nec::KEY_7: switchToPage(PAGE_TANK,     now); return;
             case ir_nec::KEY_8:
-                if (g_app.page != PAGE_TETRIS) {
+                if (g_app.page != PAGE_TETRIS &&
+                    !(g_app.page == PAGE_TANK && !g_app.debugMode && tankBattleHandlesNavKeys())) {
                     switchToPage(PAGE_TETRIS, now);
                     return;
                 }
@@ -623,6 +642,19 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             default:
                 break;
         }
+    }
+
+    // 页面 7（正常态为坦克大战）：游戏进行中接管方向键与开炮键；非进行中允许左右键翻页
+    if (g_app.page == PAGE_TANK && !g_app.debugMode) {
+        if ((ev.key == ir_nec::KEY_LEFT || ev.key == ir_nec::KEY_RIGHT) && !tankBattleHandlesNavKeys()) {
+            if (!ev.isRepeat) {
+                int8_t step = (ev.key == ir_nec::KEY_LEFT) ? -1 : +1;
+                switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + PAGE_COUNT + step) % PAGE_COUNT), now);
+            }
+            return;
+        }
+        tankBattleOnIr(ev, now);
+        return;
     }
 
     // 页面 8（俄罗斯方块）：已开局时接管左右方向键；其余控制键（UP/DOWN/PLAY/BACK/8/0/DEL）由游戏处理
@@ -697,7 +729,7 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             } else if (g_app.page == PAGE_MARKETS) {
                 marketsToggleRange();
                 g_app.marketsDirty = true;
-            } else if (g_app.page == PAGE_ENV) {
+            } else if (g_app.page == PAGE_ENV && g_app.debugMode) {
                 envUiToggleDiagMode();
                 g_app.envDirty = true;
             }
@@ -705,7 +737,7 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
 
         case ir_nec::KEY_ALIENTEK:
         case ir_nec::KEY_0:
-            if (g_app.page == PAGE_ENV) {
+            if (g_app.page == PAGE_ENV && g_app.debugMode) {
                 envUiToggleDiagMode();
                 g_app.envDirty = true;
             } else if (g_app.page == PAGE_CLOCK) {
@@ -721,7 +753,7 @@ static void handleIrEvent(const ir_nec::IrEvent& ev, uint32_t now) {
             if (g_app.page == PAGE_SYSMON) {
                 sysmonResetPeaks();
                 g_app.statsDirty = true;
-            } else if (g_app.page == PAGE_IR) {
+            } else if (g_app.page == PAGE_TANK && g_app.debugMode) {
                 irTestClear();
                 irReceiverResetStats();
                 g_app.irDirty = true;
@@ -786,29 +818,29 @@ void loop() {
     static bool     k0FeedStableLow = false;
     static bool     k0FeedLastRaw   = false;
     static uint32_t k0FeedChangeMs  = 0;
-    // 页面 6 KEY0/KEY1 边沿触发 + 防抖状态机
+    // 全局 KEY1 边沿防抖 + 5 秒长按切换调试模式状态机
+    static bool     k1StableLow     = false;
+    static bool     k1LastRaw       = false;
+    static uint32_t k1ChangeMs      = 0;
+    static uint32_t k1PressStartMs  = 0;
+    static bool     k1LongFired     = false;
+    // 页面 6 KEY0 边沿触发 + 防抖状态机
     static bool     k0EnvStableLow  = false;
     static bool     k0EnvLastRaw    = false;
     static uint32_t k0EnvChangeMs   = 0;
-    static bool     k1EnvStableLow  = false;
-    static bool     k1EnvLastRaw    = false;
-    static uint32_t k1EnvChangeMs   = 0;
     static uint32_t lastEnvUiTickMs = 0;
-    // 页面 7 KEY0/KEY1 边沿触发 + 防抖状态机
+    // 调试模式 / 页面 7 KEY0 边沿触发 + 防抖状态机
     static bool     k0IrStableLow   = false;
     static bool     k0IrLastRaw     = false;
     static uint32_t k0IrChangeMs    = 0;
-    static bool     k1IrStableLow   = false;
-    static bool     k1IrLastRaw     = false;
-    static uint32_t k1IrChangeMs    = 0;
     static uint32_t lastIrUiTickMs  = 0;
-    // 页面 8 KEY0/KEY1 边沿触发 + 防抖状态机
+    static bool     k0TankStableLow = false;
+    static bool     k0TankLastRaw   = false;
+    static uint32_t k0TankChangeMs  = 0;
+    // 页面 8 KEY0 边沿触发 + 防抖状态机
     static bool     k0TetStableLow  = false;
     static bool     k0TetLastRaw    = false;
     static uint32_t k0TetChangeMs   = 0;
-    static bool     k1TetStableLow  = false;
-    static bool     k1TetLastRaw    = false;
-    static uint32_t k1TetChangeMs   = 0;
 
     uint32_t loopStartUs = micros();
     uint32_t now = millis();
@@ -967,9 +999,41 @@ void loop() {
                 noteUserActivity(now);
             } else {
                 noteUserActivity(now);
-                // 仅在确认的按下上升沿触发一次翻页
+                // 仅在确认的按下上升沿触发一次翻页（正常模式与调试模式均支持翻页查看各页调试模块）
                 switchToPage(static_cast<UiPage>((static_cast<uint8_t>(g_app.page) + 1) % PAGE_COUNT), now);
             }
+        }
+    }
+
+    // 全局 KEY1 (PA15) 防抖 + 长按 5 秒进入/退出调试模式 + 短按释放事件
+    bool k1ShortClick = false;
+    if (g_sleepActive) {
+        k1StableLow = false;
+        k1LastRaw   = false;
+        k1LongFired = false;
+    } else {
+        bool k1Raw = (digitalRead(PIN_KEY1) == LOW);
+        if (k1Raw != k1LastRaw) {
+            k1LastRaw  = k1Raw;
+            k1ChangeMs = now;
+        }
+        if ((now - k1ChangeMs >= 30UL) && (k1Raw != k1StableLow)) {
+            k1StableLow = k1Raw;
+            if (k1StableLow) {
+                k1PressStartMs = now;
+                k1LongFired    = false;
+                noteUserActivity(now);
+            } else {
+                if (!k1LongFired) {
+                    k1ShortClick = true;
+                    noteUserActivity(now);
+                }
+            }
+        }
+        if (k1StableLow && !k1LongFired && ((uint32_t)(now - k1PressStartMs) >= KEY1_DEBUG_HOLD_MS)) {
+            k1LongFired = true;
+            noteUserActivity(now);
+            setDebugMode(!g_app.debugMode, now);
         }
     }
 
@@ -996,7 +1060,7 @@ void loop() {
             lastKeyMs = now;
             noteUserActivity(now);
             adjustVolumeByStep(-1);
-        } else if (digitalRead(PIN_KEY1) == LOW) {
+        } else if (k1StableLow && !k1LongFired) {
             lastKeyMs = now;
             noteUserActivity(now);
             adjustVolumeByStep(+1);
@@ -1034,7 +1098,7 @@ void loop() {
             g_app.marketsDirty = true;
         }
     } else if (g_app.page == PAGE_ENV) {
-        // 页面 6：KEY0 切换趋势通道 (TEMP&RH/CO2/PM)，KEY1 切换诊断视图，触控点击三模块直切统计图
+        // 页面 6：KEY0 切换趋势通道 (TEMP&RH/CO2/PM)；调试模式下默认打开 P5 I2C 诊断视图（KEY1 短按可切换诊断/趋势）；触控点击三模块直切统计图
         bool k0Low = (digitalRead(PIN_KEY0) == LOW);
         if (k0Low != k0EnvLastRaw) {
             k0EnvLastRaw = k0Low;
@@ -1049,78 +1113,62 @@ void loop() {
             }
         }
 
-        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
-        if (k1Low != k1EnvLastRaw) {
-            k1EnvLastRaw = k1Low;
-            k1EnvChangeMs = now;
-        }
-        if ((now - k1EnvChangeMs >= 30UL) && (k1Low != k1EnvStableLow)) {
-            k1EnvStableLow = k1Low;
-            if (k1EnvStableLow) {
-                noteUserActivity(now);
-                envUiToggleDiagMode();
-                g_app.envDirty = true;
-            }
+        if (k1ShortClick && g_app.debugMode) {
+            envUiToggleDiagMode();
+            g_app.envDirty = true;
         }
 
         if (hasTouch && tapX >= 0 && tapY >= 0 && envUiHandleTouch((uint16_t)tapX, (uint16_t)tapY)) {
             g_app.envDirty = true;
         }
-    } else if (g_app.page == PAGE_IR) {
-        // 页面 7：
-        //   - 测试模式：KEY0 切 CAPTURE/LIVE，KEY1 清空统计，点击屏幕进入坦克大战
-        //   - 游戏模式：KEY1 或点击右下角 EXIT 退出回红外测试页
-        bool k0Low = (digitalRead(PIN_KEY0) == LOW);
-        if (k0Low != k0IrLastRaw) {
-            k0IrLastRaw = k0Low;
-            k0IrChangeMs = now;
-        }
-        if ((now - k0IrChangeMs >= 30UL) && (k0Low != k0IrStableLow)) {
-            k0IrStableLow = k0Low;
-            if (k0IrStableLow && !g_app.irGameActive) {
-                noteUserActivity(now);
-                irTestToggleCaptureMode();
-                g_app.irDirty = true;
+    } else if (g_app.page == PAGE_TANK) {
+        if (g_app.debugMode) {
+            // 页面 7（调试模式 -> 红外调试模块）：KEY0 切 CAPTURE/LIVE，KEY1 短按清空统计
+            bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+            if (k0Low != k0IrLastRaw) {
+                k0IrLastRaw = k0Low;
+                k0IrChangeMs = now;
             }
-        }
-
-        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
-        if (k1Low != k1IrLastRaw) {
-            k1IrLastRaw = k1Low;
-            k1IrChangeMs = now;
-        }
-        if ((now - k1IrChangeMs >= 30UL) && (k1Low != k1IrStableLow)) {
-            k1IrStableLow = k1Low;
-            if (k1IrStableLow) {
-                noteUserActivity(now);
-                if (g_app.irGameActive) {
-                    g_app.irGameActive  = false;
-                    g_app.uiDirtyStatic = true;
-                    g_app.irDirty       = true;
-                    touchReset(now);
-                } else {
-                    irTestClear();
-                    irReceiverResetStats();
+            if ((now - k0IrChangeMs >= 30UL) && (k0Low != k0IrStableLow)) {
+                k0IrStableLow = k0Low;
+                if (k0IrStableLow) {
+                    noteUserActivity(now);
+                    irTestToggleCaptureMode();
                     g_app.irDirty = true;
                 }
             }
-        }
+            if (k1ShortClick) {
+                irTestClear();
+                irReceiverResetStats();
+                g_app.irDirty = true;
+            }
+        } else {
+            // 页面 7（正常模式 -> 坦克大战）：KEY0 开始/暂停/继续，KEY1 短按重开，触屏点击控制
+            bool k0Low = (digitalRead(PIN_KEY0) == LOW);
+            if (k0Low != k0TankLastRaw) {
+                k0TankLastRaw = k0Low;
+                k0TankChangeMs = now;
+            }
+            if ((now - k0TankChangeMs >= 30UL) && (k0Low != k0TankStableLow)) {
+                k0TankStableLow = k0Low;
+                if (k0TankStableLow) {
+                    noteUserActivity(now);
+                    tankBattleOnBoardKey0(now);
+                }
+            }
 
-        if (hasTouch) {
-            if (!g_app.irGameActive) {
-                g_app.irGameActive  = true;
+            if (k1ShortClick) {
                 tankBattleEnter(now);
                 g_app.uiDirtyStatic = true;
                 touchReset(now);
-            } else if (tankBattleOnTouch(tapX, tapY, now)) {
-                g_app.irGameActive  = false;
-                g_app.uiDirtyStatic = true;
-                g_app.irDirty       = true;
-                touchReset(now);
+            }
+
+            if (hasTouch) {
+                tankBattleOnTouch(tapX, tapY, now);
             }
         }
     } else if (g_app.page == PAGE_TETRIS) {
-        // 页面 8：KEY0 开始/暂停/继续，KEY1 重开，触屏点击控制
+        // 页面 8：KEY0 开始/暂停/继续，KEY1 短按重开，触屏点击控制
         bool k0Low = (digitalRead(PIN_KEY0) == LOW);
         if (k0Low != k0TetLastRaw) {
             k0TetLastRaw = k0Low;
@@ -1134,17 +1182,8 @@ void loop() {
             }
         }
 
-        bool k1Low = (digitalRead(PIN_KEY1) == LOW);
-        if (k1Low != k1TetLastRaw) {
-            k1TetLastRaw = k1Low;
-            k1TetChangeMs = now;
-        }
-        if ((now - k1TetChangeMs >= 30UL) && (k1Low != k1TetStableLow)) {
-            k1TetStableLow = k1Low;
-            if (k1TetStableLow) {
-                noteUserActivity(now);
-                tetrisOnBoardKey1(now);
-            }
+        if (k1ShortClick) {
+            tetrisOnBoardKey1(now);
         }
 
         if (hasTouch) {
@@ -1157,7 +1196,7 @@ void loop() {
     if (g_app.page == PAGE_SYSMON) {
         if (g_app.uiDirtyStatic) {
             sysmonDrawStatic(g_app.online, g_app.themeIdx);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             g_app.statsDirty = true;
@@ -1172,7 +1211,7 @@ void loop() {
     } else if (g_app.page == PAGE_MEDIA) {
         if (g_app.uiDirtyStatic) {
             mediaUiDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             g_app.mediaDirty = true;
@@ -1187,7 +1226,7 @@ void loop() {
     } else if (g_app.page == PAGE_AQUARIUM) {
         if (g_app.uiDirtyStatic) {
             aquariumDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             lastAqFrameMs = 0;
@@ -1214,7 +1253,7 @@ void loop() {
         static uint32_t lastClockAnimMs = 0;
         if (g_app.uiDirtyStatic) {
             clockWeatherDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             g_app.weatherDirty = true;
@@ -1235,7 +1274,7 @@ void loop() {
     } else if (g_app.page == PAGE_MARKETS) {
         if (g_app.uiDirtyStatic) {
             marketsDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             g_app.marketsDirty = true;
@@ -1251,7 +1290,7 @@ void loop() {
     } else if (g_app.page == PAGE_ENV) {
         if (g_app.uiDirtyStatic) {
             envUiDrawStatic(g_app.online);
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             g_app.envDirty = true;
@@ -1267,22 +1306,11 @@ void loop() {
             g_app.envDirty = false;
             didWork = true;
         }
-    } else if (g_app.page == PAGE_IR) {
-        if (g_app.irGameActive) {
-            if (g_app.uiDirtyStatic) {
-                tankBattleDrawStatic();
-                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
-                mcuBarUpdate(mcuStats);
-                g_app.uiDirtyStatic = false;
-                didWork = true;
-            }
-            if (!g_sleepActive && tankBattleTick(now)) {
-                didWork = true;
-            }
-        } else {
+    } else if (g_app.page == PAGE_TANK) {
+        if (g_app.debugMode) {
             if (g_app.uiDirtyStatic) {
                 irTestDrawStatic(g_app.online);
-                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
                 mcuBarUpdate(mcuStats);
                 g_app.uiDirtyStatic = false;
                 g_app.irDirty = true;
@@ -1295,11 +1323,22 @@ void loop() {
                 g_app.irDirty = false;
                 didWork = true;
             }
+        } else {
+            if (g_app.uiDirtyStatic) {
+                tankBattleDrawStatic();
+                mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
+                mcuBarUpdate(mcuStats);
+                g_app.uiDirtyStatic = false;
+                didWork = true;
+            }
+            if (!g_sleepActive && tankBattleTick(now)) {
+                didWork = true;
+            }
         }
     } else if (g_app.page == PAGE_TETRIS) {
         if (g_app.uiDirtyStatic) {
             tetrisDrawStatic();
-            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT);
+            mcuBarDrawStatic(static_cast<uint8_t>(g_app.page), PAGE_COUNT, g_app.debugMode);
             mcuBarUpdate(mcuStats);
             g_app.uiDirtyStatic = false;
             didWork = true;

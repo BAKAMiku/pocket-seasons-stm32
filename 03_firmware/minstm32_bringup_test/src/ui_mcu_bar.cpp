@@ -99,7 +99,7 @@ static uint16_t gaugeCol(uint8_t pct, uint16_t normalCol) {
     return normalCol;
 }
 
-void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount) {
+void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount, bool debugMode) {
     lcdFillRect(0, 224, LCD_W, 16, COL_BAR_BG);
     lcdDrawHLine(0, 224, LCD_W, COL_BORDER);
 
@@ -125,23 +125,33 @@ void mcuBarDrawStatic(uint8_t pageIdx, uint8_t pageCount) {
     lcdDrawVLine(171, 226, 13, COL_BORDER);
 
     const char* keyHint = "WK:NEXT IR:1-8";
-    switch (pageIdx) {
-        case 0: keyHint = "K0/TAP:FED WK:PG"; break;
-        case 1: keyHint = "WK:PG IR:1-8/DEL"; break;
-        case 2: keyHint = "K0/1:VOL WK:NEXT"; break;
-        case 3: keyHint = "TAP/OK:THM WK:PG"; break;
-        case 4: keyHint = "TAP/OK:1Y  WK:PG"; break;
-        case 5: keyHint = "K0:CH K1:DIAG WK"; break;
-        case 6: keyHint = "TAP:TANK K0/1 WK"; break;
-        case 7: keyHint = "PLAY:GO/P K1:RST"; break;
-        default: break;
+    uint16_t hintCol = COLOR_WHITE;
+    if (debugMode) {
+        hintCol = COL_AMBER;
+        switch (pageIdx) {
+            case 5: keyHint = "DBG:I2C K1:5S EX"; break;
+            case 6: keyHint = "DBG:IR K0/1 5S:X"; break;
+            default: keyHint = "DBG MODE K1:5S:X"; break;
+        }
+    } else {
+        switch (pageIdx) {
+            case 0: keyHint = "K0/TAP:FED WK:PG"; break;
+            case 1: keyHint = "WK:PG IR:1-8/DEL"; break;
+            case 2: keyHint = "K0/1:VOL WK:NEXT"; break;
+            case 3: keyHint = "TAP/OK:THM WK:PG"; break;
+            case 4: keyHint = "TAP/OK:1Y  WK:PG"; break;
+            case 5: keyHint = "K0:CH TAP:8H WK "; break;
+            case 6: keyHint = "PLAY:GO K0/1 WK "; break;
+            case 7: keyHint = "PLAY:GO/P K1:RST"; break;
+            default: break;
+        }
     }
-    lcdDrawText(175, 229, keyHint, COLOR_WHITE, COL_BAR_BG, 1, 18);
+    lcdDrawText(175, 229, keyHint, hintCol, COL_BAR_BG, 1, 18);
 
     lcdDrawVLine(287, 226, 13, COL_BORDER);
     char pbuf[8];
-    snprintf(pbuf, sizeof(pbuf), "P%u/%u", (unsigned)(pageIdx + 1), (unsigned)pageCount);
-    lcdDrawText(292, 229, pbuf, COLOR_CYAN, COL_BAR_BG, 1, 4);
+    snprintf(pbuf, sizeof(pbuf), "%c%u/%u", debugMode ? 'D' : 'P', (unsigned)(pageIdx + 1), (unsigned)pageCount);
+    lcdDrawText(292, 229, pbuf, debugMode ? COL_AMBER : COLOR_CYAN, COL_BAR_BG, 1, 4);
 }
 
 void mcuBarUpdate(const McuStats& s) {
