@@ -19,11 +19,13 @@ import datetime
 import math
 import os
 import sqlite3
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 from protocol import (
     ENV_BACKLOG_COLD_BUCKET_SEC,
@@ -78,6 +80,12 @@ class EnvSeries:
     co2_ppm: List[float]
     raw_count: int = 0
     bucket_sec: int = 0
+    bucket_widths: List[int] = field(default_factory=list)
+    is_gap_marker: List[bool] = field(default_factory=list)
+    valid_minutes_temp: List[int] = field(default_factory=list)
+    valid_minutes_humi: List[int] = field(default_factory=list)
+    valid_minutes_co2: List[int] = field(default_factory=list)
+    expected_minutes: int = 0
 
 
 @dataclass
@@ -100,6 +108,10 @@ class _MergedPoint:
     bucket_width: int
 
 
+class ExportCancelledError(Exception):
+    """CSV 后台导出被用户取消。"""
+
+
 class EnvStore:
     """线程安全的 SQLite 环境历史数据库（原始点表 + 冷桶表分离存储）。"""
 
@@ -113,6 +125,21 @@ class EnvStore:
             check_same_thread=False,
         )
         self._init_schema()
+
+    def open_readonly_connection(self) -> sqlite3.Connection:
+        """为后台读线程创建独立只读 WAL 连接（不与写线程共享连接或互斥锁）。"""
+        abs_path = self.db_path.resolve().as_posix()
+        uri = f"file:{quote(abs_path, safe='/:')}?mode=ro"
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        return conn
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -172,24 +199,32 @@ class EnvStore:
 
         sample_ts = int(time.time()) if ts is None else int(ts)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO env_samples
-                    (ts, co2_ppm, temp_c, humi_rh, pm25, pm10, status_mask, source_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sample_ts,
-                    telemetry.co2_ppm if telemetry.co2_valid else None,
-                    telemetry.temp_c if telemetry.trh_valid else None,
-                    telemetry.humi_rh if telemetry.trh_valid else None,
-                    telemetry.pm25 if telemetry.pm_valid else None,
-                    telemetry.pm10 if telemetry.pm_valid else None,
-                    int(telemetry.status),
-                    SRC_LIVE,
-                ),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute("BEGIN")
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO env_samples
+                        (ts, co2_ppm, temp_c, humi_rh, pm25, pm10, status_mask, source_type)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sample_ts,
+                        telemetry.co2_ppm if telemetry.co2_valid else None,
+                        telemetry.temp_c if telemetry.trh_valid else None,
+                        telemetry.humi_rh if telemetry.trh_valid else None,
+                        telemetry.pm25 if telemetry.pm_valid else None,
+                        telemetry.pm10 if telemetry.pm_valid else None,
+                        int(telemetry.status),
+                        SRC_LIVE,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                raise
         return True
 
     def insert_backlog_batch(
@@ -294,13 +329,40 @@ class EnvStore:
             r2 = self._conn.execute("SELECT COUNT(*) FROM env_buckets").fetchone()
         return (int(r1[0]) if r1 else 0) + (int(r2[0]) if r2 else 0)
 
-    def _build_merged_points(self, start_ts: int, end_ts: int) -> List[_MergedPoint]:
-        """
-        顺序无关合并 env_samples 与 env_buckets，生成统一有效序列：
-          - 对每个冷桶 [b_start, b_start + width)，按通道检查桶内是否存在有效原始点；
-          - 某通道在桶内已有原始点时，该通道仅保留原始点（抑制冷桶该通道，杜绝重复计权）；
-          - 若冷桶所有通道均已被原始点覆盖，则跳过该冷桶。
-        """
+    def _fetch_rows_snapshot(
+        self,
+        start_ts: int,
+        end_ts: int,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Tuple[List[tuple], List[tuple]]:
+        if conn is not None:
+            conn.execute("BEGIN")
+            try:
+                raw_rows = conn.execute(
+                    """
+                    SELECT ts, temp_c, humi_rh, co2_ppm, pm25, pm10, status_mask
+                    FROM env_samples
+                    WHERE ts >= ? AND ts <= ?
+                    ORDER BY ts ASC
+                    """,
+                    (start_ts, end_ts),
+                ).fetchall()
+                bucket_rows = conn.execute(
+                    """
+                    SELECT bucket_start_ts, bucket_width_sec, temp_c, humi_rh, co2_ppm, pm25, pm10, status_mask
+                    FROM env_buckets
+                    WHERE bucket_start_ts >= ? AND bucket_start_ts <= ?
+                    ORDER BY bucket_start_ts ASC, bucket_width_sec ASC
+                    """,
+                    (start_ts, end_ts),
+                ).fetchall()
+            finally:
+                try:
+                    conn.execute("COMMIT")
+                except Exception:
+                    pass
+            return raw_rows, bucket_rows
+
         with self._lock:
             raw_rows = self._conn.execute(
                 """
@@ -320,6 +382,21 @@ class EnvStore:
                 """,
                 (start_ts, end_ts),
             ).fetchall()
+        return raw_rows, bucket_rows
+
+    def _build_merged_points(
+        self,
+        start_ts: int,
+        end_ts: int,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> List[_MergedPoint]:
+        """
+        顺序无关合并 env_samples 与 env_buckets，生成统一有效序列：
+          - 对每个冷桶 [b_start, b_start + width)，按通道检查桶内是否存在有效原始点；
+          - 某通道在桶内已有原始点时，该通道仅保留原始点（抑制冷桶该通道，杜绝重复计权）；
+          - 若冷桶所有通道均已被原始点覆盖，则跳过该冷桶。
+        """
+        raw_rows, bucket_rows = self._fetch_rows_snapshot(start_ts, end_ts, conn=conn)
 
         merged: List[_MergedPoint] = []
         raw_pts: List[_MergedPoint] = []
@@ -397,6 +474,7 @@ class EnvStore:
         end_ts: int,
         bucket_sec: int = 0,
         gap_threshold_sec: Optional[int] = None,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> EnvSeries:
         """
         查询 [start_ts, end_ts] 的统一有效曲线，并严格在离线缺口/空桶处插入 NaN 断点。
@@ -409,18 +487,18 @@ class EnvStore:
         """
         s_ts = int(start_ts)
         e_ts = int(end_ts)
-        merged = self._build_merged_points(s_ts, e_ts)
+        merged = self._build_merged_points(s_ts, e_ts, conn=conn)
         if not merged:
             return EnvSeries([], [], [], [], raw_count=0, bucket_sec=bucket_sec)
 
         if bucket_sec > 0:
-            # 先按 60s 等长时间桶归并，保证每个时间片权重一致，再聚合到目标 bucket_sec
-            norm_buckets: Dict[int, Tuple[List[float], List[float], List[float]]] = {}
+            # 第一步：先按 60s 等长分钟桶逐通道求均值，消除原始 5s 点与 60s 冷桶采样密度差异导致的加权失衡
+            minute_buckets: Dict[int, Tuple[List[float], List[float], List[float]]] = {}
             for pt in merged:
-                b_key = (pt.ts // bucket_sec) * bucket_sec
-                if b_key not in norm_buckets:
-                    norm_buckets[b_key] = ([], [], [])
-                tl, hl, cl = norm_buckets[b_key]
+                m_key = (pt.ts // 60) * 60
+                if m_key not in minute_buckets:
+                    minute_buckets[m_key] = ([], [], [])
+                tl, hl, cl = minute_buckets[m_key]
                 if pt.temp_c is not None:
                     tl.append(pt.temp_c)
                 if pt.humi_rh is not None:
@@ -428,12 +506,33 @@ class EnvStore:
                 if pt.co2_ppm is not None:
                     cl.append(pt.co2_ppm)
 
-            keys = sorted(norm_buckets.keys())
+            # 第二步：将有效分钟均值等权汇总到目标 bucket_sec（空分钟不计分母，记录逐通道有效分钟数）
+            agg_buckets: Dict[int, Tuple[List[float], List[float], List[float]]] = {}
+            for m_key in sorted(minute_buckets.keys()):
+                tl, hl, cl = minute_buckets[m_key]
+                b_key = (m_key // bucket_sec) * bucket_sec
+                if b_key not in agg_buckets:
+                    agg_buckets[b_key] = ([], [], [])
+                atl, ahl, acl = agg_buckets[b_key]
+                if tl:
+                    atl.append(sum(tl) / len(tl))
+                if hl:
+                    ahl.append(sum(hl) / len(hl))
+                if cl:
+                    acl.append(sum(cl) / len(cl))
+
+            keys = sorted(agg_buckets.keys())
             gap_sec = gap_threshold_sec if gap_threshold_sec is not None else bucket_sec
+            expected_min = max(1, bucket_sec // 60) if bucket_sec >= 60 else 1
             timestamps: List[float] = []
             temps: List[float] = []
             humis: List[float] = []
             co2s: List[float] = []
+            widths: List[int] = []
+            gaps: List[bool] = []
+            vm_t: List[int] = []
+            vm_h: List[int] = []
+            vm_c: List[int] = []
             prev_ts: Optional[int] = None
             for k in keys:
                 if prev_ts is not None and (k - prev_ts) > gap_sec:
@@ -441,11 +540,21 @@ class EnvStore:
                     temps.append(NAN)
                     humis.append(NAN)
                     co2s.append(NAN)
-                tl, hl, cl = norm_buckets[k]
+                    widths.append(-1)
+                    gaps.append(True)
+                    vm_t.append(0)
+                    vm_h.append(0)
+                    vm_c.append(0)
+                atl, ahl, acl = agg_buckets[k]
                 timestamps.append(float(k))
-                temps.append(sum(tl) / len(tl) if tl else NAN)
-                humis.append(sum(hl) / len(hl) if hl else NAN)
-                co2s.append(sum(cl) / len(cl) if cl else NAN)
+                temps.append(sum(atl) / len(atl) if atl else NAN)
+                humis.append(sum(ahl) / len(ahl) if ahl else NAN)
+                co2s.append(sum(acl) / len(acl) if acl else NAN)
+                widths.append(int(bucket_sec))
+                gaps.append(False)
+                vm_t.append(len(atl))
+                vm_h.append(len(ahl))
+                vm_c.append(len(acl))
                 prev_ts = k
 
             return EnvSeries(
@@ -455,6 +564,12 @@ class EnvStore:
                 co2_ppm=co2s,
                 raw_count=len(keys),
                 bucket_sec=bucket_sec,
+                bucket_widths=widths,
+                is_gap_marker=gaps,
+                valid_minutes_temp=vm_t,
+                valid_minutes_humi=vm_h,
+                valid_minutes_co2=vm_c,
+                expected_minutes=expected_min,
             )
 
         raw_gap = gap_threshold_sec if gap_threshold_sec is not None else 30
@@ -462,6 +577,8 @@ class EnvStore:
         temps = []
         humis = []
         co2s = []
+        widths = []
+        gaps = []
         prev_pt: Optional[_MergedPoint] = None
         for pt in merged:
             if prev_pt is not None:
@@ -480,11 +597,15 @@ class EnvStore:
                     temps.append(NAN)
                     humis.append(NAN)
                     co2s.append(NAN)
+                    widths.append(-1)
+                    gaps.append(True)
 
             timestamps.append(float(pt.ts))
             temps.append(pt.temp_c if pt.temp_c is not None else NAN)
             humis.append(pt.humi_rh if pt.humi_rh is not None else NAN)
             co2s.append(pt.co2_ppm if pt.co2_ppm is not None else NAN)
+            widths.append(int(pt.bucket_width) if pt.is_bucket else 0)
+            gaps.append(False)
             prev_pt = pt
 
         return EnvSeries(
@@ -494,6 +615,9 @@ class EnvStore:
             co2_ppm=co2s,
             raw_count=len(merged),
             bucket_sec=0,
+            bucket_widths=widths,
+            is_gap_marker=gaps,
+            expected_minutes=0,
         )
 
     def query_recent(self, hours: float, now_ts: Optional[int] = None) -> EnvSeries:
@@ -507,34 +631,125 @@ class EnvStore:
             bucket_sec = 300  # 30D -> 5 min buckets
         return self.query_range(start_ts, end_ts, bucket_sec=bucket_sec)
 
+    def query_recent_readonly(
+        self,
+        hours: float,
+        now_ts: Optional[int] = None,
+        include_counts: bool = False,
+    ) -> Tuple[EnvSeries, Optional[Tuple[int, int]]]:
+        """
+        使用独立只读 WAL 连接查询区间曲线（不获取写入锁，避免阻塞通信写入线程）。
+        返回 (EnvSeries, (raw_rows_count, bucket_rows_count) or None)。
+        """
+        end_ts = int(time.time()) if now_ts is None else int(now_ts)
+        start_ts = end_ts - int(round(hours * 3600))
+        if hours <= 24.0:
+            bucket_sec = 0
+        elif hours <= 24.0 * 7:
+            bucket_sec = 60
+        else:
+            bucket_sec = 300
+
+        ro = self.open_readonly_connection()
+        try:
+            series = self.query_range(start_ts, end_ts, bucket_sec=bucket_sec, conn=ro)
+            counts: Optional[Tuple[int, int]] = None
+            if include_counts:
+                r1 = ro.execute("SELECT COUNT(*) FROM env_samples").fetchone()
+                r2 = ro.execute("SELECT COUNT(*) FROM env_buckets").fetchone()
+                counts = (int(r1[0]) if r1 else 0, int(r2[0]) if r2 else 0)
+            return series, counts
+        finally:
+            try:
+                ro.close()
+            except Exception:
+                pass
+
     def export_csv(self, output_path: Path | str, start_ts: Optional[int] = None, end_ts: Optional[int] = None) -> int:
+        return self.export_csv_atomic(output_path, start_ts=start_ts, end_ts=end_ts, use_readonly=False)
+
+    def export_csv_atomic(
+        self,
+        output_path: Path | str,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+        *,
+        use_readonly: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        chunk_size: int = 2000,
+    ) -> int:
+        """
+        原子分块导出合并明细 CSV：
+          - 冻结 [start_ts, end_ts] 与同一 WAL 只读快照，跨块保留左闭右开桶合并语义；
+          - 先写入目标同目录临时文件，全部刷盘关闭后用 os.replace 原子替换；
+          - 中途取消或发生 IO/权限错误时清理临时文件，目标原文件不受损。
+        """
         s_ts = 0 if start_ts is None else int(start_ts)
         e_ts = int(time.time()) + MAX_CLOCK_SKEW_SEC if end_ts is None else int(end_ts)
-        merged = self._build_merged_points(s_ts, e_ts)
+
+        if cancel_check is not None and cancel_check():
+            raise ExportCancelledError("导出已取消")
+
+        if use_readonly:
+            ro = self.open_readonly_connection()
+            try:
+                merged = self._build_merged_points(s_ts, e_ts, conn=ro)
+            finally:
+                try:
+                    ro.close()
+                except Exception:
+                    pass
+        else:
+            merged = self._build_merged_points(s_ts, e_ts)
+
+        if cancel_check is not None and cancel_check():
+            raise ExportCancelledError("导出已取消")
 
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        with out_p.open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f)
-            writer.writerow(
-                ["timestamp", "local_time", "co2_ppm", "temp_c", "humi_rh", "pm25", "pm10", "status_mask", "kind"]
+        tmp_path: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".pocket_seasons_export_",
+                suffix=".tmp",
+                dir=str(out_p.parent),
             )
-            for pt in merged:
-                dt_str = datetime.datetime.fromtimestamp(pt.ts).strftime("%Y-%m-%d %H:%M:%S")
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
                 writer.writerow(
-                    [
-                        pt.ts,
-                        dt_str,
-                        "" if pt.co2_ppm is None else int(round(pt.co2_ppm)),
-                        "" if pt.temp_c is None else f"{pt.temp_c:.1f}",
-                        "" if pt.humi_rh is None else f"{pt.humi_rh:.1f}",
-                        "" if pt.pm25 is None else pt.pm25,
-                        "" if pt.pm10 is None else pt.pm10,
-                        f"0x{pt.status_mask:02X}",
-                        f"bucket_{pt.bucket_width}s" if pt.is_bucket else "raw",
-                    ]
+                    ["timestamp", "local_time", "co2_ppm", "temp_c", "humi_rh", "pm25", "pm10", "status_mask", "kind"]
                 )
-        return len(merged)
+                step = max(1, int(chunk_size))
+                for idx, pt in enumerate(merged):
+                    if (idx % step) == 0 and cancel_check is not None and cancel_check():
+                        raise ExportCancelledError("导出已取消")
+                    dt_str = datetime.datetime.fromtimestamp(pt.ts).strftime("%Y-%m-%d %H:%M:%S")
+                    writer.writerow(
+                        [
+                            pt.ts,
+                            dt_str,
+                            "" if pt.co2_ppm is None else int(round(pt.co2_ppm)),
+                            "" if pt.temp_c is None else f"{pt.temp_c:.1f}",
+                            "" if pt.humi_rh is None else f"{pt.humi_rh:.1f}",
+                            "" if pt.pm25 is None else pt.pm25,
+                            "" if pt.pm10 is None else pt.pm10,
+                            f"0x{pt.status_mask:02X}",
+                            f"bucket_{pt.bucket_width}s" if pt.is_bucket else "raw",
+                        ]
+                    )
+                f.flush()
+            if cancel_check is not None and cancel_check():
+                raise ExportCancelledError("导出已取消")
+            os.replace(str(tmp_path), str(out_p))
+            tmp_path = None
+            return len(merged)
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def close(self) -> None:
         with self._lock:

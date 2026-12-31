@@ -6,15 +6,35 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
 from env_store import default_app_data_dir
+from transport import parse_host_port
 
 AUTOSTART_APP_NAME = "PocketSeasonsCompanion"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+_VALID_SERIAL_RE = re.compile(r"^(COM\d{1,3}|/dev/[\w.\-/]+)$", re.IGNORECASE)
+
+
+def validate_serial_port_text(text: str) -> str:
+    """校验手填串口名（空串表示自动探测）；非法值抛出 ValueError。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if not _VALID_SERIAL_RE.match(s):
+        raise ValueError(f"无效的串口名称：{s!r}（示例：COM3 或 /dev/ttyUSB0）")
+    if s.upper().startswith("COM"):
+        num = int(s[3:])
+        if num < 1 or num > 256:
+            raise ValueError(f"串口号超出范围：{s!r}")
+        return f"COM{num}"
+    return s
 
 
 @dataclass
@@ -33,6 +53,52 @@ class AppConfig:
     chart_range_hours: float = 24.0
     chart_normalized: bool = False
     minimize_to_tray_on_close: bool = True
+
+    def effective_wifi_security(self) -> str:
+        """返回当前 Wi-Fi 配置实际生效的安全模式：plain | tls | mtls。"""
+        if self.cert_file or self.key_file:
+            return "mtls"
+        if self.tls_enabled or self.ca_file:
+            return "tls"
+        return "plain"
+
+    def active_link_key(self) -> tuple:
+        """返回影响当前活动链路的最小参数集，用于判断是否需要触发重连。"""
+        if self.mode == "wifi":
+            return (
+                "wifi",
+                self.tcp_address.strip(),
+                bool(self.tls_enabled),
+                self.ca_file.strip(),
+                self.cert_file.strip(),
+                self.key_file.strip(),
+                self.tls_server_name.strip(),
+            )
+        return ("serial", self.serial_port.strip(), int(self.baudrate))
+
+    def validate(self, *, check_cert_files: bool = True, strict_tls_fields: bool = False) -> None:
+        """按当前模式校验活动链路参数；非法时抛出 ValueError。"""
+        if self.mode not in ("wifi", "serial"):
+            raise ValueError(f"不支持的连接模式：{self.mode!r}")
+
+        if self.mode == "wifi":
+            parse_host_port(self.tcp_address)
+            sec = self.effective_wifi_security()
+            if sec in ("tls", "mtls"):
+                if strict_tls_fields and not self.tls_server_name.strip():
+                    raise ValueError("启用 TLS/mTLS 时请填写服务端名称（SNI / 证书主机名）")
+                if self.ca_file.strip() and check_cert_files and not Path(self.ca_file.strip()).is_file():
+                    raise ValueError(f"CA 证书文件不存在：{self.ca_file}")
+                if sec == "mtls":
+                    if not self.cert_file.strip() or not self.key_file.strip():
+                        raise ValueError("mTLS 双向认证必须同时指定客户端证书与私钥文件")
+                    if check_cert_files:
+                        if not Path(self.cert_file.strip()).is_file():
+                            raise ValueError(f"客户端证书文件不存在：{self.cert_file}")
+                        if not Path(self.key_file.strip()).is_file():
+                            raise ValueError(f"客户端私钥文件不存在：{self.key_file}")
+        else:
+            self.serial_port = validate_serial_port_text(self.serial_port)
 
     @classmethod
     def config_path(cls) -> Path:
@@ -59,12 +125,29 @@ class AppConfig:
             return cls()
 
     def save(self, path: Optional[Path] = None) -> None:
+        """原子写入配置 JSON（先写同目录临时文件再 os.replace，避免半写损坏）。"""
         cfg_path = path or self.config_path()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        tmp_path: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".config_",
+                suffix=".tmp",
+                dir=str(cfg_path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+            os.replace(str(tmp_path), str(cfg_path))
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 def _resolve_pythonw_executable() -> str:
@@ -120,6 +203,6 @@ def set_autostart_enabled(enabled: bool, launcher_path: Optional[Path] = None) -
                     winreg.DeleteValue(key, AUTOSTART_APP_NAME)
                 except FileNotFoundError:
                     pass
-        return True
+        return is_autostart_enabled() == bool(enabled)
     except Exception:
         return False
