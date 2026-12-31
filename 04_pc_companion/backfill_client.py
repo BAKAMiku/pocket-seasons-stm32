@@ -15,11 +15,12 @@ from __future__ import annotations
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
-from env_store import EnvStore
+from env_store import BackfillInsertStats, EnvStore
 from protocol import (
     EnvBacklogMsgType,
+    EnvBacklogRecord,
     EnvBacklogResponse,
     EnvSyncOp,
     EnvSyncTier,
@@ -37,6 +38,17 @@ class BackfillSummary:
     hot_dropped: int = 0
     cold_dropped: int = 0
     error: str = ""
+    termination_reason: str = "completed"
+
+
+@dataclass
+class PendingBackfillCommit:
+    tier: int
+    session_id: int
+    batch_id: int
+    records: tuple[EnvBacklogRecord, ...]
+    tz_offset_sec: Optional[int]
+    now_unix: Optional[int]
 
 
 class BackfillSyncClient:
@@ -49,12 +61,16 @@ class BackfillSyncClient:
         min_gap_s: float = 0.08,
         max_retries: int = 4,
         tz_offset_sec: Optional[int] = None,
+        async_commit: bool = False,
+        session_id_alloc: Optional[Callable[[], int]] = None,
     ) -> None:
         self._store = store
         self._timeout_s = timeout_s
         self._min_gap_s = min_gap_s
         self._max_retries = max_retries
         self._tz_offset_sec = tz_offset_sec
+        self._async_commit = async_commit
+        self._session_id_alloc = session_id_alloc
 
         self._next_session_id = 1
         self._active = False
@@ -63,6 +79,8 @@ class BackfillSyncClient:
         self._pending_op: Optional[int] = None
         self._pending_batch_id = 0
         self._awaiting_reply = False
+        self._awaiting_commit = False
+        self._pending_commit: Optional[PendingBackfillCommit] = None
         self._last_tx_mono = 0.0
         self._next_tx_mono = 0.0
         self._retries = 0
@@ -72,11 +90,34 @@ class BackfillSyncClient:
     def active(self) -> bool:
         return self._active
 
+    @property
+    def session_id(self) -> int:
+        return self._session_id
+
+    @property
+    def awaiting_commit(self) -> bool:
+        return self._awaiting_commit
+
     def reset(self) -> None:
         self._active = False
         self._pending_op = None
         self._awaiting_reply = False
+        self._awaiting_commit = False
+        self._pending_commit = None
         self._retries = 0
+
+    def abort(self, reason: str = "aborted") -> Optional[BackfillSummary]:
+        """中止当前活跃补传会话，失效旧请求、未发 ACK 与在途提交。"""
+        if not self._active:
+            self.reset()
+            return None
+        self._summary.ok = False
+        self._summary.termination_reason = reason
+        if not self._summary.error:
+            self._summary.error = f"sync aborted: {reason}"
+        done = self._summary
+        self.reset()
+        return done
 
     def start_sync(self, now_mono: Optional[float] = None) -> bool:
         """启动新一轮 HOT -> COLD 补传；若当前已有进行中会话则忽略（防重复 DEV_INFO 并发）。"""
@@ -88,7 +129,27 @@ class BackfillSyncClient:
         self._begin_tier(EnvSyncTier.HOT, now)
         return True
 
+    def restart_sync(
+        self,
+        now_mono: Optional[float] = None,
+        reason: str = "device_reset",
+    ) -> Optional[BackfillSummary]:
+        """设备复位等确认新会话场景：废弃旧会话（返回其终态摘要），并用新会话号从 HOT 重新开始。"""
+        aborted = self.abort(reason=reason) if self._active else None
+        now = time.monotonic() if now_mono is None else now_mono
+        self._active = True
+        self._summary = BackfillSummary()
+        self._begin_tier(EnvSyncTier.HOT, now)
+        return aborted
+
+    def take_pending_commit(self) -> Optional[PendingBackfillCommit]:
+        item = self._pending_commit
+        self._pending_commit = None
+        return item
+
     def _alloc_session_id(self) -> int:
+        if self._session_id_alloc is not None:
+            return int(self._session_id_alloc())
         sid = self._next_session_id
         self._next_session_id = 1 if sid >= 0xFFFF else (sid + 1)
         return sid
@@ -99,6 +160,8 @@ class BackfillSyncClient:
         self._pending_op = EnvSyncOp.BEGIN
         self._pending_batch_id = 0
         self._awaiting_reply = False
+        self._awaiting_commit = False
+        self._pending_commit = None
         self._retries = 0
         self._next_tx_mono = now
 
@@ -107,7 +170,7 @@ class BackfillSyncClient:
         在主循环每次短步进中调用（零阻塞）：
         返回 (待发送帧 bytes or None, 更新后的 seq, 若超时终止则返回 BackfillSummary 否则 None)。
         """
-        if not self._active or self._pending_op is None:
+        if not self._active or self._pending_op is None or self._awaiting_commit:
             return None, seq, None
 
         now = time.monotonic() if now_mono is None else now_mono
@@ -133,6 +196,7 @@ class BackfillSyncClient:
             if self._retries > self._max_retries:
                 self._summary.ok = False
                 self._summary.error = f"tier={self._tier.name} sync timeout"
+                self._summary.termination_reason = "timeout"
                 done = self._summary
                 self.reset()
                 return None, seq, done
@@ -159,13 +223,15 @@ class BackfillSyncClient:
         """
         处理收到的 0x87 CMD_ENV_BACKLOG 帧：
         - 校验 session_id / tier 严格匹配；
-        - DATA 帧先提交 SQLite 事务，成功才调度 ACK；失败不 ACK，退出本次补传并保留设备缓存；
+        - DATA 帧先提交 SQLite 事务（同步或异步），成功才调度 ACK；失败不 ACK，退出本次补传并保留设备缓存；
         - END 帧切至 COLD 或结束整个补传并返回 BackfillSummary。
         """
         if not self._active:
             return None
         if resp.session_id != self._session_id or resp.tier != self._tier:
             return None  # 丢弃旧会话/错层迟到帧
+        if self._awaiting_commit:
+            return None  # 等待当前批次异步落盘完成，期间忽略重复帧
 
         now = time.monotonic() if now_mono is None else now_mono
         self._awaiting_reply = False
@@ -174,6 +240,7 @@ class BackfillSyncClient:
         if resp.msg_type == EnvBacklogMsgType.ERR:
             self._summary.ok = False
             self._summary.error = f"device ERR code={resp.aux} tier={self._tier.name}"
+            self._summary.termination_reason = "device_err"
             done = self._summary
             self.reset()
             return done
@@ -190,11 +257,26 @@ class BackfillSyncClient:
             if self._tier == EnvSyncTier.HOT:
                 self._begin_tier(EnvSyncTier.COLD, now + self._min_gap_s)
                 return None
+            self._summary.termination_reason = "completed"
             done = self._summary
             self.reset()
             return done
 
-        # MSG_DATA: 事务落盘后再发 ACK
+        # MSG_DATA: 异步模式交给独立写线程，暂停发下一请求直到提交结果返回
+        if self._async_commit:
+            self._awaiting_commit = True
+            self._pending_batch_id = resp.batch_id
+            self._pending_commit = PendingBackfillCommit(
+                tier=int(resp.tier),
+                session_id=int(resp.session_id),
+                batch_id=int(resp.batch_id),
+                records=tuple(resp.records),
+                tz_offset_sec=self._tz_offset_sec,
+                now_unix=now_unix,
+            )
+            return None
+
+        # 同步模式：事务落盘后再发 ACK
         try:
             st = self._store.insert_backlog_batch(
                 tier=resp.tier,
@@ -206,6 +288,7 @@ class BackfillSyncClient:
             # 提交失败绝不发 ACK，保留设备环数据等待下次恢复
             self._summary.ok = False
             self._summary.error = f"db commit failed: {exc}"
+            self._summary.termination_reason = "db_commit_failed"
             done = self._summary
             self.reset()
             return done
@@ -216,5 +299,44 @@ class BackfillSyncClient:
 
         self._pending_op = EnvSyncOp.ACK
         self._pending_batch_id = resp.batch_id
+        self._next_tx_mono = now + self._min_gap_s
+        return None
+
+    def on_commit_result(
+        self,
+        session_id: int,
+        tier: int,
+        batch_id: int,
+        stats: Optional[BackfillInsertStats],
+        error: Optional[str] = None,
+        now_mono: Optional[float] = None,
+    ) -> Optional[BackfillSummary]:
+        """异步写入完成后由通信线程调用，严格核对 session_id/tier/batch_id 后决定是否调度 ACK。"""
+        if not self._active or not self._awaiting_commit:
+            return None
+        if (
+            int(session_id) != self._session_id
+            or int(tier) != int(self._tier)
+            or int(batch_id) != self._pending_batch_id
+        ):
+            return None  # 丢弃旧会话/旧批次的迟到提交结果
+
+        self._awaiting_commit = False
+        now = time.monotonic() if now_mono is None else now_mono
+
+        if error or stats is None:
+            self._summary.ok = False
+            self._summary.error = f"db commit failed: {error or 'unknown'}"
+            self._summary.termination_reason = "db_commit_failed"
+            done = self._summary
+            self.reset()
+            return done
+
+        self._summary.inserted += stats.inserted
+        self._summary.duplicates += stats.duplicates
+        self._summary.skipped += stats.skipped
+
+        self._pending_op = EnvSyncOp.ACK
+        self._pending_batch_id = batch_id
         self._next_tx_mono = now + self._min_gap_s
         return None

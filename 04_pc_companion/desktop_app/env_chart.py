@@ -116,53 +116,56 @@ class EnvTrendChart(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        # 顶部控制栏：区间切换 + 曲线开关 + 归一化切换 + 导出 CSV
-        ctrl_bar = QHBoxLayout()
-        ctrl_bar.setSpacing(6)
+        # 顶部控制栏：支持窄屏自动折行（APP-11），保证所有按钮与图例在 820px 下可见且不遮挡
+        self._ctrl_container = QVBoxLayout()
+        self._ctrl_container.setSpacing(6)
+
+        self._ctrl_row1 = QHBoxLayout()
+        self._ctrl_row1.setSpacing(6)
+        self._ctrl_row2 = QHBoxLayout()
+        self._ctrl_row2.setSpacing(6)
 
         range_label = QLabel("时间区间：")
         range_label.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
-        ctrl_bar.addWidget(range_label)
+        self._ctrl_row1.addWidget(range_label)
 
         for label, hrs in self.RANGES:
             btn = QPushButton(label)
             btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(26)
-            btn.setMinimumWidth(42)
+            btn.setMinimumWidth(40)
             btn.setStyleSheet(self._range_btn_style())
             btn.clicked.connect(lambda _checked=False, h=hrs: self._select_range(h))
-            ctrl_bar.addWidget(btn)
+            self._ctrl_row1.addWidget(btn)
             self._range_buttons[hrs] = btn
-
-        ctrl_bar.addSpacing(14)
 
         self._chk_temp = self._make_legend_check("温度 (°C)", COLOR_TEMP)
         self._chk_humi = self._make_legend_check("湿度 (%RH)", COLOR_HUMI)
         self._chk_co2 = self._make_legend_check("CO₂ (ppm)", COLOR_CO2)
-        ctrl_bar.addWidget(self._chk_temp)
-        ctrl_bar.addWidget(self._chk_humi)
-        ctrl_bar.addWidget(self._chk_co2)
-
-        ctrl_bar.addStretch(1)
 
         self._btn_norm = QPushButton("归一化 0-100%")
         self._btn_norm.setCheckable(True)
         self._btn_norm.setChecked(self._normalized)
+        self._btn_norm.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._btn_norm.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_norm.setFixedHeight(26)
         self._btn_norm.setStyleSheet(self._action_btn_style())
         self._btn_norm.toggled.connect(self._on_norm_toggled)
-        ctrl_bar.addWidget(self._btn_norm)
 
         self._btn_export = QPushButton("导出 CSV")
+        self._btn_export.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_export.setFixedHeight(26)
         self._btn_export.setStyleSheet(self._action_btn_style())
         self._btn_export.clicked.connect(self.export_requested.emit)
-        ctrl_bar.addWidget(self._btn_export)
 
-        root.addLayout(ctrl_bar)
+        self._ctrl_container.addLayout(self._ctrl_row1)
+        self._ctrl_container.addLayout(self._ctrl_row2)
+        self._toolbar_wrapped: Optional[bool] = None
+        self._relayout_toolbar(wide=True)
+        root.addLayout(self._ctrl_container)
 
         # 图表容器
         chart_frame = QFrame()
@@ -310,6 +313,8 @@ class EnvTrendChart(QWidget):
 
         # 底部统计摘要
         self._stats_label = QLabel("当前区间尚无采样数据，等待设备 0x83 上报...")
+        self._stats_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._stats_label.setFixedHeight(20)
         self._stats_label.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; padding: 0 6px; border: none;")
         chart_layout.addWidget(self._stats_label)
 
@@ -357,10 +362,64 @@ class EnvTrendChart(QWidget):
             self._hours = 24.0
             self._range_buttons[24.0].setChecked(True)
 
+    DEFAULT_HOVER_HINT = "移动鼠标至曲线上方查看精确数值（离线时段自动断线，不补零）"
+
     def _select_range(self, hours: float) -> None:
         self._hours = hours
         self._sync_range_buttons()
+        self.clear_hover()
         self.range_changed.emit(hours)
+
+    def clear_hover(self) -> None:
+        """清除悬停准星与读数（切换区间、无数据或鼠标离开时调用）。"""
+        self._is_hovering = False
+        self._last_hover_key = None
+        if self._vline.isVisible():
+            self._vline.hide()
+        self._hover_label.setText(self.DEFAULT_HOVER_HINT)
+
+    def _relayout_toolbar(self, wide: bool) -> None:
+        want_wrapped = not wide
+        if self._toolbar_wrapped == want_wrapped:
+            return
+        self._toolbar_wrapped = want_wrapped
+        # 从两行中移除动态控件与伸缩项
+        for w in (self._chk_temp, self._chk_humi, self._chk_co2, self._btn_norm, self._btn_export):
+            self._ctrl_row1.removeWidget(w)
+            self._ctrl_row2.removeWidget(w)
+        # 清理行尾伸缩项
+        for lay in (self._ctrl_row1, self._ctrl_row2):
+            for i in range(lay.count() - 1, -1, -1):
+                item = lay.itemAt(i)
+                if item is not None and item.spacerItem() is not None:
+                    lay.takeAt(i)
+        if wide:
+            self._ctrl_row1.addSpacing(10)
+            self._ctrl_row1.addWidget(self._chk_temp)
+            self._ctrl_row1.addWidget(self._chk_humi)
+            self._ctrl_row1.addWidget(self._chk_co2)
+            self._ctrl_row1.addStretch(1)
+            self._ctrl_row1.addWidget(self._btn_norm)
+            self._ctrl_row1.addWidget(self._btn_export)
+        else:
+            self._ctrl_row1.addStretch(1)
+            self._ctrl_row1.addWidget(self._btn_norm)
+            self._ctrl_row1.addWidget(self._btn_export)
+            self._ctrl_row2.addWidget(self._chk_temp)
+            self._ctrl_row2.addWidget(self._chk_humi)
+            self._ctrl_row2.addWidget(self._chk_co2)
+            self._ctrl_row2.addStretch(1)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_toolbar(wide=(self.width() >= 860))
+
+    def set_export_busy(self, busy: bool) -> None:
+        self._btn_export.setText("取消导出" if busy else "导出 CSV")
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.clear_hover()
 
     @property
     def current_hours(self) -> float:
@@ -442,6 +501,7 @@ class EnvTrendChart(QWidget):
                 self._curve_co2_norm,
             ):
                 c.setData(empty, empty)
+            self.clear_hover()
             self._stats_label.setText("当前区间尚无采样数据，等待设备 0x83 上报...")
             return
 
@@ -484,9 +544,13 @@ class EnvTrendChart(QWidget):
 
     def _update_stats_footer(self) -> None:
         s = self._series
-        parts = [f"样本点数：{s.raw_count}"]
         if s.bucket_sec > 0:
-            parts.append(f"聚合步长：{s.bucket_sec // 60} 分钟")
+            parts = [
+                f"有效桶数：{s.raw_count}",
+                f"每 {s.bucket_sec // 60} 分钟一组（桶均值统计）",
+            ]
+        else:
+            parts = [f"有效点数：{s.raw_count}（图上点统计）"]
 
         def _fmt_stat(vals: List[float], label: str, unit: str, fmt: str) -> Optional[str]:
             clean = [v for v in vals if is_finite(v)]
@@ -503,61 +567,109 @@ class EnvTrendChart(QWidget):
                 parts.append(stat)
         self._stats_label.setText("   |   ".join(parts))
 
-    def _on_mouse_moved(self, evt) -> None:
+    def _is_gap_index(self, idx: int) -> bool:
+        s = self._series
+        if idx < len(s.is_gap_marker):
+            return bool(s.is_gap_marker[idx])
+        return (
+            not is_finite(s.temp_c[idx])
+            and not is_finite(s.humi_rh[idx])
+            and not is_finite(s.co2_ppm[idx])
+        )
+
+    def _point_width(self, idx: int) -> int:
+        s = self._series
+        if idx < len(s.bucket_widths) and s.bucket_widths[idx] >= 0:
+            return int(s.bucket_widths[idx])
+        return max(0, int(s.bucket_sec))
+
+    def _find_hover_target(self, x_val: float, px_to_sec: float) -> Optional[int]:
+        """基于有效区间、缺口边界、实际采样粒度与像素距离定位悬停样本；缺口或越界返回 None。"""
+        ts_list = self._series.timestamps
+        n = len(ts_list)
+        if n == 0:
+            return None
+
+        idx = bisect.bisect_left(ts_list, x_val)
+
+        # 收集左右相邻的有效点（不跨过缺口标记吸附到远处样本）
+        candidates: List[int] = []
+        if idx > 0 and not self._is_gap_index(idx - 1):
+            candidates.append(idx - 1)
+        if idx < n and not self._is_gap_index(idx):
+            candidates.append(idx)
+
+        if not candidates:
+            return None
+
+        best_idx: Optional[int] = None
+        best_dist = float("inf")
+
+        for c in candidates:
+            pt_start = ts_list[c]
+            bw = self._point_width(c)
+            pt_end = pt_start + bw
+            if pt_start <= x_val <= pt_end:
+                # 光标严格落在当前桶覆盖区间内
+                dist = 0.0
+                max_tol = 0.0
+            else:
+                dist = min(abs(x_val - pt_start), abs(x_val - pt_end))
+                if bw > 0:
+                    # 聚合桶/冷桶：外部吸附不超过半个桶宽，且受像素距离约束
+                    max_tol = min(bw * 0.5, max(10.0, px_to_sec * 8.0))
+                else:
+                    # 5s 原始点：外部吸附严格不超过 15s（绝不跨缺口吸附）
+                    max_tol = min(15.0, max(5.0, px_to_sec * 8.0))
+
+            if dist <= max_tol and dist < best_dist:
+                best_dist = dist
+                best_idx = c
+
+        return best_idx
+
+    def hover_at_timestamp(self, x_val: float, px_to_sec: float = 1.0) -> str:
+        """根据给定时间戳更新准星与悬停文案并返回最终文本（便于单测与事件复用）。"""
         if not self._series.timestamps:
-            self._is_hovering = False
-            if self._vline.isVisible():
-                self._vline.hide()
-            return
-        pos = evt[0]
-        if not self._plot.vb.sceneBoundingRect().contains(pos):
-            self._is_hovering = False
-            self._last_hover_key = None
-            if self._vline.isVisible():
-                self._vline.hide()
-            return
+            self.clear_hover()
+            return self._hover_label.text()
 
         self._is_hovering = True
-        mouse_pt = self._plot.vb.mapSceneToView(pos)
-        x_val = float(mouse_pt.x())
-        ts_list = self._series.timestamps
-        idx = bisect.bisect_left(ts_list, x_val)
-        if idx <= 0:
-            nearest = 0
-        elif idx >= len(ts_list):
-            nearest = len(ts_list) - 1
-        else:
-            nearest = idx - 1 if abs(ts_list[idx - 1] - x_val) <= abs(ts_list[idx] - x_val) else idx
+        nearest = self._find_hover_target(x_val, px_to_sec)
 
-        # 若光标远离任何样本点（处于离线缺口区），标记为离线
-        snap_ts = ts_list[nearest]
-        max_snap_gap = max(60.0, self._hours * 3600.0 * 0.02)
-        if abs(snap_ts - x_val) > max_snap_gap:
+        if nearest is None:
             gap_sec = int(round(x_val))
             hover_key = ("gap", gap_sec)
-            if hover_key == self._last_hover_key:
-                return
-            self._last_hover_key = hover_key
-            self._vline.setPos(x_val)
-            if not self._vline.isVisible():
-                self._vline.show()
-            try:
-                t_str = datetime.datetime.fromtimestamp(x_val).strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                t_str = "--"
-            self._hover_label.setText(f"时间 {t_str}   |   离线缺口（无采样数据）")
-            return
+            if hover_key != self._last_hover_key:
+                self._last_hover_key = hover_key
+                self._vline.setPos(x_val)
+                if not self._vline.isVisible():
+                    self._vline.show()
+                try:
+                    t_str = datetime.datetime.fromtimestamp(x_val).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    t_str = "--"
+                self._hover_label.setText(f"时间 {t_str}   |   无采样数据（离线缺口）")
+            return self._hover_label.text()
 
-        hover_key = ("pt", nearest, snap_ts)
+        snap_ts = self._series.timestamps[nearest]
+        hover_key = ("pt", nearest, snap_ts, self._normalized)
         if hover_key == self._last_hover_key:
-            return
+            return self._hover_label.text()
         self._last_hover_key = hover_key
 
         self._vline.setPos(snap_ts)
         if not self._vline.isVisible():
             self._vline.show()
 
-        dt_str = datetime.datetime.fromtimestamp(snap_ts).strftime("%Y-%m-%d %H:%M:%S")
+        bw = self._point_width(nearest)
+        dt_start = datetime.datetime.fromtimestamp(snap_ts)
+        if bw > 0:
+            dt_end = datetime.datetime.fromtimestamp(snap_ts + bw)
+            dt_str = f"{dt_start.strftime('%Y-%m-%d %H:%M')}–{dt_end.strftime('%H:%M')}"
+        else:
+            dt_str = dt_start.strftime("%Y-%m-%d %H:%M:%S")
+
         t_v = self._series.temp_c[nearest]
         h_v = self._series.humi_rh[nearest]
         c_v = self._series.co2_ppm[nearest]
@@ -566,9 +678,41 @@ class EnvTrendChart(QWidget):
         h_txt = f"{h_v:.1f} %RH" if is_finite(h_v) else "--"
         c_txt = f"{int(round(c_v))} ppm" if is_finite(c_v) else "--"
 
-        self._hover_label.setText(
-            f"<b>{dt_str}</b>"
+        cov_part = ""
+        exp_min = self._series.expected_minutes
+        if exp_min > 1 and nearest < len(self._series.valid_minutes_co2):
+            max_vm = max(
+                self._series.valid_minutes_temp[nearest] if nearest < len(self._series.valid_minutes_temp) else 0,
+                self._series.valid_minutes_humi[nearest] if nearest < len(self._series.valid_minutes_humi) else 0,
+                self._series.valid_minutes_co2[nearest],
+            )
+            if 0 < max_vm < exp_min:
+                cov_part = f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_MUTED};'>有效 {max_vm}/{exp_min} 分钟</span>"
+
+        mode_tag = " [归一化]" if self._normalized else ""
+        text = (
+            f"<b>{dt_str}</b>{mode_tag}"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_TEMP};'>温度：{t_txt}</span>"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_HUMI};'>湿度：{h_txt}</span>"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_CO2};'>CO₂：{c_txt}</span>"
+            f"{cov_part}"
         )
+        self._hover_label.setText(text)
+        return text
+
+    def _on_mouse_moved(self, evt) -> None:
+        if not self._series.timestamps:
+            self.clear_hover()
+            return
+        pos = evt[0]
+        rect = self._plot.vb.sceneBoundingRect()
+        if not rect.contains(pos):
+            self.clear_hover()
+            return
+
+        mouse_pt = self._plot.vb.mapSceneToView(pos)
+        x_val = float(mouse_pt.x())
+        view_range = self._plot.vb.viewRange()[0]
+        px_w = max(1.0, float(rect.width()))
+        px_to_sec = abs(float(view_range[1]) - float(view_range[0])) / px_w
+        self.hover_at_timestamp(x_val, px_to_sec=px_to_sec)

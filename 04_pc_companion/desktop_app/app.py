@@ -1,23 +1,28 @@
 """
 桌面四季（Pocket Seasons）Windows 桌面伴侣主入口：
-  - 单实例锁（QLocalServer），重复打开自动唤起主窗
-  - Win10 右下角系统托盘常驻 + 动态状态图标 + 右键菜单
-  - 集成 CompanionEngine（Wi-Fi 桥 / 有线串口推送 + 0x81 控音 + 0x83 入库）
+  - 单实例锁（QLocalServer）：探测失败后重试唤起，确认取得所有权才启动引擎（APP-06）；
+  - Win10 右下角系统托盘常驻 + 与主窗共享 DisplayStateModel（APP-02），窗口隐藏时仍更新过期/历史状态；
+  - 选择性重连：仅活动链路参数变化才重连，改关闭偏好/城市不打断连接（APP-05）；
+  - 统一幂等退出：先停新任务、排空/取消后台作业与写线程、确认退出后再关库与释放单实例（APP-06）。
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from typing import Optional
+import time
+from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from app_config import AppConfig, is_autostart_enabled, set_autostart_enabled
-from companion_engine import CompanionEngine, ConnectionSnapshot, PcStatusSnapshot
+import app_config as app_config_mod
+from app_config import AppConfig
+from companion_engine import CompanionEngine, ConnectionSnapshot, StorageStatusSnapshot
+from desktop_app.display_state import DisplayStateModel
+from desktop_app.history_jobs import HistoryJobManager
 from desktop_app.main_window import MainWindow
 from env_store import EnvStore
 from protocol import EnvTelemetry
@@ -26,7 +31,7 @@ SINGLETON_SERVER_NAME = "PocketSeasonsCompanion_SingleInstance_v1"
 
 
 def create_tray_icon(state: str = "disconnected") -> QIcon:
-    """绘制高对比度 Win10 系统托盘状态图标（绿=在线 / 黄=连接中 / 灰=离线）。"""
+    """绘制高对比度 Win10 系统托盘状态图标（绿=在线 / 黄=连接中或过期 / 红=停止 / 灰=离线）。"""
     size = 64
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
@@ -38,25 +43,25 @@ def create_tray_icon(state: str = "disconnected") -> QIcon:
     if state == "connected":
         ring_color = QColor("#22C55E")
         accent = QColor("#38BDF8")
-    elif state == "connecting":
+    elif state in ("connecting", "stale"):
         ring_color = QColor("#F59E0B")
         accent = QColor("#FBBF24")
+    elif state == "stopped":
+        ring_color = QColor("#EF4444")
+        accent = QColor("#FCA5A5")
     else:
         ring_color = QColor("#64748B")
         accent = QColor("#94A3B8")
 
-    # 外圈底板
     painter.setBrush(bg_color)
     painter.setPen(QPen(ring_color, 5))
     painter.drawRoundedRect(5, 5, size - 10, size - 10, 14, 14)
 
-    # 内部简易趋势折线图腾
     painter.setPen(QPen(accent, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.drawLine(15, 40, 26, 28)
     painter.drawLine(26, 28, 36, 35)
     painter.drawLine(36, 35, 49, 20)
 
-    # 右上角状态点
     painter.setBrush(ring_color)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawEllipse(42, 12, 10, 10)
@@ -70,79 +75,132 @@ class EngineSignals(QObject):
     env_received = Signal(object, int)
     mcu_status_updated = Signal(object)
     backfill_completed = Signal(object)
+    storage_status_changed = Signal(object)
+    data_committed = Signal(str)
 
 
 class PocketSeasonsApp:
-    def __init__(self, start_minimized: bool = False) -> None:
+    def __init__(
+        self,
+        start_minimized: bool = False,
+        *,
+        server_name: str = SINGLETON_SERVER_NAME,
+        config: Optional[AppConfig] = None,
+        store: Optional[EnvStore] = None,
+        engine: Optional[CompanionEngine] = None,
+        clock: Callable[[], float] = time.monotonic,
+        auto_start_engine: bool = True,
+        exit_on_duplicate: bool = True,
+    ) -> None:
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setQuitOnLastWindowClosed(False)
         self._app.setApplicationName("PocketSeasonsCompanion")
         self._app.setWindowIcon(create_tray_icon("connected"))
 
+        self._server_name = server_name
         self._server: Optional[QLocalServer] = None
-        if not self._acquire_single_instance():
-            sys.exit(0)
+        self._quitting = False
+        self._cleaned_up = False
+        self._acquired_singleton = self._acquire_single_instance()
+        if not self._acquired_singleton:
+            if exit_on_duplicate:
+                sys.exit(0)
+            return
 
-        self._config = AppConfig.load()
-        self._store = EnvStore()
+        self._config = config if config is not None else AppConfig.load()
+        self._store = store if store is not None else EnvStore()
+        self._display_state = DisplayStateModel(clock=clock)
+        self._jobs = HistoryJobManager(self._store)
         self._signals = EngineSignals()
-        self._latest_env: Optional[EnvTelemetry] = None
-        self._latest_conn = ConnectionSnapshot()
         self._notified_tray_once = False
 
-        self._window = MainWindow(self._config, self._store)
+        self._window = MainWindow(
+            self._config,
+            self._store,
+            display_state=self._display_state,
+            job_manager=self._jobs,
+            clock=clock,
+        )
         self._window.setWindowIcon(create_tray_icon("connected"))
 
-        self._engine = CompanionEngine(
+        self._engine = engine or CompanionEngine(
             config=self._config,
             store=self._store,
             on_connection=self._signals.connection_changed.emit,
             on_env=self._signals.env_received.emit,
             on_mcu_status=self._signals.mcu_status_updated.emit,
             on_backfill=self._signals.backfill_completed.emit,
+            on_storage_status=self._signals.storage_status_changed.emit,
+            on_data_committed=self._signals.data_committed.emit,
+            clock=clock,
         )
 
-        # 绑定信号
+        # 绑定引擎信号
         self._signals.connection_changed.connect(self._on_connection_changed)
         self._signals.env_received.connect(self._on_env_received)
         self._signals.mcu_status_updated.connect(self._window.on_mcu_status_updated)
         self._signals.backfill_completed.connect(self._window.on_backfill_completed)
+        self._signals.storage_status_changed.connect(self._on_storage_status_changed)
+        self._signals.data_committed.connect(self._window.on_data_committed)
 
+        # 绑定主窗信号
         self._window.config_updated.connect(self._on_config_updated)
         self._window.reconnect_requested.connect(self._engine.request_reconnect)
         self._window.toggle_mode_requested.connect(self._toggle_connection_mode)
         self._window.hidden_to_tray.connect(self._on_hidden_to_tray)
+        self._window.quit_requested.connect(self.quit_app)
 
         # 系统托盘
         self._tray = QSystemTrayIcon(create_tray_icon("connecting"), self._app)
-        self._tray.setToolTip("桌面四季 · Pocket Seasons（启动中...）")
+        self._tray.setToolTip(self._display_state.format_tray_tooltip())
         self._tray.activated.connect(self._on_tray_activated)
         self._build_tray_menu()
         self._tray.show()
 
+        # 托盘独立 1s 新鲜度刷新定时器（主窗隐藏时仍更新托盘过期状态）
+        self._tray_timer = QTimer()
+        self._tray_timer.setInterval(1000)
+        self._tray_timer.timeout.connect(self._refresh_tray_view)
+        self._tray_timer.start()
+
         self._window.update_config_ref(self._config)
-        self._engine.start()
+        self._refresh_tray_view()
+        if auto_start_engine:
+            self._engine.start()
 
         if not start_minimized:
             self.show_window()
 
-    def _acquire_single_instance(self) -> bool:
+    @property
+    def acquired_singleton(self) -> bool:
+        return self._acquired_singleton
+
+    def _wake_existing_instance(self) -> bool:
         probe = QLocalSocket()
-        probe.connectToServer(SINGLETON_SERVER_NAME)
+        probe.connectToServer(self._server_name)
         if probe.waitForConnected(250):
             probe.write(b"SHOW")
             probe.flush()
             probe.waitForBytesWritten(250)
             probe.disconnectFromServer()
+            return True
+        return False
+
+    def _acquire_single_instance(self) -> bool:
+        """严格获取单实例所有权：先探测已有实例唤起；监听失败时重试唤起，未获所有权绝不启动引擎。"""
+        if self._wake_existing_instance():
             return False
 
-        QLocalServer.removeServer(SINGLETON_SERVER_NAME)
+        QLocalServer.removeServer(self._server_name)
         server = QLocalServer()
-        if not server.listen(SINGLETON_SERVER_NAME):
+        if server.listen(self._server_name):
+            server.newConnection.connect(self._on_second_instance)
+            self._server = server
             return True
-        server.newConnection.connect(self._on_second_instance)
-        self._server = server
-        return True
+
+        # 竞争窗口或权限冲突：再尝试唤起已有实例一次，确认无法接管时返回 False
+        self._wake_existing_instance()
+        return False
 
     def _on_second_instance(self) -> None:
         if self._server is None:
@@ -191,7 +249,7 @@ class PocketSeasonsApp:
 
         self._act_autostart = QAction("开机自动启动", menu)
         self._act_autostart.setCheckable(True)
-        self._act_autostart.setChecked(is_autostart_enabled())
+        self._act_autostart.setChecked(app_config_mod.is_autostart_enabled())
         self._act_autostart.triggered.connect(self._on_autostart_toggled)
         menu.addAction(self._act_autostart)
 
@@ -229,71 +287,98 @@ class PocketSeasonsApp:
             )
 
     def _on_connection_changed(self, snap: ConnectionSnapshot) -> None:
-        self._latest_conn = snap
         self._window.on_connection_changed(snap)
-        self._tray.setIcon(create_tray_icon(snap.state))
-        if snap.state == "connected":
-            self._act_status.setText(f"● 已连接 {snap.endpoint} ({snap.fw_version})")
-        elif snap.state == "connecting":
-            self._act_status.setText(f"● 正在连接 {snap.endpoint}...")
-        else:
-            self._act_status.setText(f"● 未连接 ({snap.endpoint})")
-        self._refresh_tray_tooltip()
+        self._refresh_tray_view()
 
     def _on_env_received(self, env: EnvTelemetry, ts: int) -> None:
-        self._latest_env = env
         self._window.on_env_received(env, ts)
-        self._refresh_tray_tooltip()
+        self._refresh_tray_view()
 
-    def _refresh_tray_tooltip(self) -> None:
-        state_cn = {"connected": "已连接", "connecting": "连接中", "disconnected": "未连接"}.get(
-            self._latest_conn.state, "未知"
-        )
-        lines = [f"桌面四季 · {state_cn} ({self._latest_conn.endpoint})"]
-        if self._latest_env is not None:
-            e = self._latest_env
-            t_s = f"{e.temp_c:.1f}°C" if (e.trh_valid and e.temp_c is not None) else "--"
-            h_s = f"{e.humi_rh:.1f}%" if (e.trh_valid and e.humi_rh is not None) else "--"
-            c_s = f"{e.co2_ppm} ppm" if (e.co2_valid and e.co2_ppm is not None) else "--"
-            lines.append(f"温度 {t_s} | 湿度 {h_s} | CO₂ {c_s}")
-        self._tray.setToolTip("\n".join(lines))
+    def _on_storage_status_changed(self, snap: StorageStatusSnapshot) -> None:
+        self._window.on_storage_status_changed(snap)
+        self._refresh_tray_view()
+
+    def _refresh_tray_view(self) -> None:
+        conn = self._display_state.conn
+        ev_fresh = self._display_state.env_freshness()
+        icon_state = "stale" if (conn.state == "connected" and ev_fresh.state == "stale") else conn.state
+        self._tray.setIcon(create_tray_icon(icon_state))
+        if conn.state == "connected":
+            extra = f" · {ev_fresh.label}" if ev_fresh.state == "stale" else ""
+            self._act_status.setText(f"● 已连接 {conn.endpoint} ({conn.fw_version}){extra}")
+        elif conn.state == "connecting":
+            self._act_status.setText(f"● 正在连接 {conn.endpoint}...")
+        elif conn.state == "stopped":
+            self._act_status.setText("● 通信引擎已停止")
+        else:
+            self._act_status.setText(f"● 未连接 ({conn.endpoint})")
+        self._tray.setToolTip(self._display_state.format_tray_tooltip())
 
     def _switch_mode(self, mode: str) -> None:
         if mode == self._config.mode:
             return
+        old_cfg = AppConfig(**self._config.__dict__)
         self._config.mode = mode
-        self._config.save()
-        self._sync_config_to_all()
+        try:
+            self._config.save()
+        except Exception:
+            pass
+        self._sync_config_to_all(old_cfg=old_cfg)
 
     def _toggle_connection_mode(self) -> None:
         self._switch_mode("serial" if self._config.mode == "wifi" else "wifi")
 
     def _on_config_updated(self, new_cfg: AppConfig) -> None:
+        old_cfg = self._config
         self._config = new_cfg
-        self._sync_config_to_all()
+        self._sync_config_to_all(old_cfg=old_cfg)
 
-    def _sync_config_to_all(self) -> None:
+    def _sync_config_to_all(self, *, old_cfg: Optional[AppConfig] = None) -> None:
         self._act_wifi.setText(f"Wi-Fi 无线桥 ({self._config.tcp_address})")
         self._act_wifi.setChecked(self._config.mode == "wifi")
         self._act_serial.setChecked(self._config.mode == "serial")
-        self._act_autostart.setChecked(is_autostart_enabled())
+        self._act_autostart.setChecked(app_config_mod.is_autostart_enabled())
         self._window.update_config_ref(self._config)
-        self._engine.apply_config(self._config, reconnect=True)
+        # 仅当活动链路参数实际变化时才触发重连（APP-05）
+        need_reconnect = old_cfg is None or (old_cfg.active_link_key() != self._config.active_link_key())
+        self._engine.apply_config(self._config, reconnect=need_reconnect)
 
     def _on_autostart_toggled(self, checked: bool) -> None:
-        ok = set_autostart_enabled(bool(checked))
-        if not ok:
-            self._act_autostart.setChecked(is_autostart_enabled())
+        ok = app_config_mod.set_autostart_enabled(bool(checked))
+        actual = app_config_mod.is_autostart_enabled()
+        self._act_autostart.setChecked(actual)
+        if not ok or actual != bool(checked):
+            self._tray.showMessage(
+                "开机自启设置未生效",
+                f"写入 Windows 启动项失败，当前实际状态：{'已启用' if actual else '未启用'}。",
+                QSystemTrayIcon.MessageIcon.Warning,
+                3000,
+            )
 
-    def quit_app(self) -> None:
+    def quit_app(self, *, timeout: float = 3.0, exit_event_loop: bool = True) -> bool:
+        """幂等有序退出：先停任务与通信/写线程，确认使用者均已退出后再关闭数据库与单实例。"""
+        if self._quitting:
+            return self._cleaned_up
+        self._quitting = True
+
+        self._tray_timer.stop()
         self._window.set_force_quit(True)
         self._tray.hide()
-        self._engine.stop()
-        self._store.close()
+
+        jobs_ok = self._window.shutdown_jobs(timeout=timeout) and self._jobs.shutdown(timeout=timeout)
+        engine_ok = self._engine.stop(timeout=timeout)
+
+        # 仅确认读/写线程全部退出后才关闭 SQLite，避免关库后并发读写异常
+        if jobs_ok and engine_ok:
+            self._store.close()
         if self._server is not None:
             self._server.close()
+            self._server = None
         self._window.close()
-        self._app.quit()
+        self._cleaned_up = bool(jobs_ok and engine_ok)
+        if exit_event_loop:
+            self._app.quit()
+        return self._cleaned_up
 
     def run(self) -> int:
         return self._app.exec()
