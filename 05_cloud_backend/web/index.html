@@ -33,8 +33,20 @@
     }
     .tab.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 650; }
     .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-    .chart-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 13px; }
-    canvas { width: 100%; height: 200px; display: block; }
+    .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+    .chart-wrap { position: relative; }
+    canvas { width: 100%; height: 200px; display: block; cursor: crosshair; touch-action: pan-y; }
+    .chart-tooltip {
+      position: absolute; top: 8px; left: 0; z-index: 10; pointer-events: none;
+      display: none; min-width: 148px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(15, 23, 42, 0.94); border: 1px solid #475569;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4); font-size: 12px; line-height: 1.5;
+    }
+    .chart-tooltip .tt-time { color: var(--muted); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+    .chart-tooltip .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-variant-numeric: tabular-nums; }
+    .chart-tooltip .tt-name { display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+    .chart-tooltip .tt-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+    .chart-tooltip .tt-val { font-weight: 650; color: var(--text); }
     .summary-bar { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 4px; }
     .err { color: #f87171; }
   </style>
@@ -62,6 +74,11 @@
         <div class="sub" id="sCo2">等待上报</div>
       </div>
       <div class="card">
+        <div class="label">PM2.5 / PM10</div>
+        <div class="val" id="vPm">--<span class="unit">µg/m³</span></div>
+        <div class="sub" id="sPm">等待上报</div>
+      </div>
+      <div class="card">
         <div class="label">温度</div>
         <div class="val" id="vTemp">--<span class="unit">°C</span></div>
         <div class="sub" id="sTemp">等待上报</div>
@@ -71,18 +88,13 @@
         <div class="val" id="vHumi">--<span class="unit">%RH</span></div>
         <div class="sub" id="sHumi">等待上报</div>
       </div>
-      <div class="card">
-        <div class="label">PM2.5 / PM10</div>
-        <div class="val" id="vPm">--<span class="unit">µg/m³</span></div>
-        <div class="sub" id="sPm">等待上报</div>
-      </div>
     </section>
 
     <div class="toolbar">
       <div class="tabs" id="rangeTabs">
         <button class="tab" data-range="1h">1H</button>
-        <button class="tab" data-range="8h">8H</button>
-        <button class="tab active" data-range="24h">24H</button>
+        <button class="tab active" data-range="8h">8H</button>
+        <button class="tab" data-range="24h">24H</button>
         <button class="tab" data-range="7d">7D</button>
         <button class="tab" data-range="30d">30D</button>
       </div>
@@ -90,16 +102,25 @@
     </div>
 
     <div class="chart-card">
-      <div class="chart-head"><strong>CO₂ (ppm)</strong><span id="hoverCo2" style="color:var(--muted)">悬停查看数值</span></div>
-      <canvas id="cCo2"></canvas>
+      <div class="chart-head"><strong>CO₂ (ppm)</strong></div>
+      <div class="chart-wrap">
+        <canvas id="cCo2"></canvas>
+        <div id="tipCo2" class="chart-tooltip"></div>
+      </div>
     </div>
     <div class="chart-card">
-      <div class="chart-head"><strong>温度 (°C) & 湿度 (%RH)</strong><span id="hoverTrh" style="color:var(--muted)">悬停查看数值</span></div>
-      <canvas id="cTrh"></canvas>
+      <div class="chart-head"><strong>PM2.5 & PM10 (µg/m³)</strong></div>
+      <div class="chart-wrap">
+        <canvas id="cPm"></canvas>
+        <div id="tipPm" class="chart-tooltip"></div>
+      </div>
     </div>
     <div class="chart-card">
-      <div class="chart-head"><strong>PM2.5 & PM10 (µg/m³)</strong><span id="hoverPm" style="color:var(--muted)">悬停查看数值</span></div>
-      <canvas id="cPm"></canvas>
+      <div class="chart-head"><strong>温度 (°C) & 湿度 (%RH)</strong></div>
+      <div class="chart-wrap">
+        <canvas id="cTrh"></canvas>
+        <div id="tipTrh" class="chart-tooltip"></div>
+      </div>
     </div>
   </div>
 
@@ -109,7 +130,7 @@
     const GB_COLORS = ["#22C55E", "#EAB308", "#F97316", "#EF4444", "#A855F7", "#C81E4E"];
     const GB_LABELS = ["空气优", "空气良", "轻度污染", "中度污染", "重度污染", "严重污染"];
 
-    let activeRange = "24h";
+    let activeRange = "8h";
     let latestPoint = null;
     let latestServerSkew = 0;
     let lastSeriesBucketTs = 0;
@@ -194,8 +215,62 @@
       updateAgeDisplay();
     }
 
-    function drawChart(canvasId, points, lines) {
-      const canvas = document.getElementById(canvasId);
+    const CHARTS = [
+      {
+        canvasId: "cCo2",
+        tipId: "tipCo2",
+        lines: [{ key: "co2", label: "CO₂", unit: "ppm", color: "#22C55E", fixed: false }],
+      },
+      {
+        canvasId: "cPm",
+        tipId: "tipPm",
+        lines: [
+          { key: "pm25", label: "PM2.5", unit: "µg/m³", color: "#FACC15", fixed: false },
+          { key: "pm10", label: "PM10", unit: "µg/m³", color: "#C084FC", fixed: false },
+        ],
+      },
+      {
+        canvasId: "cTrh",
+        tipId: "tipTrh",
+        lines: [
+          { key: "temp_c", label: "温度", unit: "°C", color: "#F97316", fixed: true },
+          { key: "humi_rh", label: "湿度", unit: "%RH", color: "#38BDF8", fixed: true },
+        ],
+      },
+    ];
+    const chartStates = Object.create(null);
+
+    function fmtLineVal(v, fixed) {
+      if (v == null || Number.isNaN(v)) return "--";
+      if (fixed) return Number(v).toFixed(1);
+      return Number.isInteger(v) ? String(v) : Number(v).toFixed(1);
+    }
+
+    function updateHoverUI(cfg, state, hoverIdx) {
+      const tipEl = document.getElementById(cfg.tipId);
+      if (hoverIdx == null || !state || !state.hasData || hoverIdx < 0 || hoverIdx >= seriesData.length) {
+        tipEl.style.display = "none";
+        return;
+      }
+
+      const pt = seriesData[hoverIdx];
+      const timeText = fmtTime(pt.ts, true);
+      const rowsHtml = cfg.lines.map((ln) => {
+        const valStr = fmtLineVal(pt[ln.key], ln.fixed);
+        return `<div class="tt-row"><span class="tt-name"><span class="tt-dot" style="background:${ln.color}"></span>${ln.label}</span><span class="tt-val">${valStr}</span></div>`;
+      }).join("");
+      tipEl.innerHTML = `<div class="tt-time">${timeText}${pt.est ? " (估算)" : ""}</div>${rowsHtml}`;
+      tipEl.style.display = "block";
+
+      const x = state.xOf(hoverIdx);
+      const tipW = tipEl.offsetWidth || 160;
+      const preferRight = x + 14 + tipW <= state.w - 4;
+      const left = preferRight ? x + 14 : Math.max(4, x - tipW - 14);
+      tipEl.style.left = `${Math.round(left)}px`;
+    }
+
+    function drawChart(cfg, points) {
+      const canvas = document.getElementById(cfg.canvasId);
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth || 600;
       const h = 200;
@@ -209,12 +284,18 @@
       const cw = w - pad.l - pad.r;
       const ch = h - pad.t - pad.b;
 
+      const prevHoverIdx = chartStates[cfg.canvasId]?.hoverIdx ?? null;
+      const hoverIdx = (prevHoverIdx != null && prevHoverIdx >= 0 && prevHoverIdx < points.length)
+        ? prevHoverIdx : null;
+
       let vals = [];
-      for (const p of points) for (const ln of lines) if (p[ln.key] != null) vals.push(p[ln.key]);
+      for (const p of points) for (const ln of cfg.lines) if (p[ln.key] != null) vals.push(p[ln.key]);
       if (!vals.length) {
+        chartStates[cfg.canvasId] = { hasData: false, hoverIdx: null, w, h, pad, cw, ch };
         ctx.fillStyle = "#64748b";
         ctx.font = "13px system-ui";
         ctx.fillText("当前时间窗暂无有效样本", pad.l + 10, pad.t + ch / 2);
+        updateHoverUI(cfg, chartStates[cfg.canvasId], null);
         return;
       }
       let minV = Math.min(...vals), maxV = Math.max(...vals);
@@ -237,7 +318,7 @@
       const xOf = (idx) => pad.l + (n > 1 ? (idx / (n - 1)) * cw : cw / 2);
       const yOf = (v) => pad.t + ch - ((v - minV) / (maxV - minV)) * ch;
 
-      for (const ln of lines) {
+      for (const ln of cfg.lines) {
         ctx.strokeStyle = ln.color;
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -251,6 +332,34 @@
         ctx.stroke();
       }
 
+      // Hover crosshair and highlighted points
+      if (hoverIdx != null) {
+        const hx = xOf(hoverIdx);
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(hx, pad.t);
+        ctx.lineTo(hx, pad.t + ch);
+        ctx.stroke();
+        ctx.restore();
+
+        const pt = points[hoverIdx];
+        for (const ln of cfg.lines) {
+          const v = pt[ln.key];
+          if (v == null) continue;
+          const hy = yOf(v);
+          ctx.beginPath();
+          ctx.arc(hx, hy, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = ln.color;
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = "#0f172a";
+          ctx.stroke();
+        }
+      }
+
       // X-axis endpoints
       if (n > 0) {
         const withDate = activeRange === "7d" || activeRange === "30d";
@@ -259,19 +368,48 @@
         const endLbl = fmtTime(points[n - 1].ts, withDate);
         ctx.fillText(endLbl, w - pad.r - ctx.measureText(endLbl).width, h - 6);
       }
+
+      const state = { hasData: true, hoverIdx, w, h, pad, cw, ch, n, xOf, yOf };
+      chartStates[cfg.canvasId] = state;
+      updateHoverUI(cfg, state, hoverIdx);
     }
 
     function renderAllCharts() {
-      drawChart("cCo2", seriesData, [{ key: "co2", color: "#38bdf8" }]);
-      drawChart("cTrh", seriesData, [
-        { key: "temp_c", color: "#f97316" },
-        { key: "humi_rh", color: "#22c55e" },
-      ]);
-      drawChart("cPm", seriesData, [
-        { key: "pm25", color: "#eab308" },
-        { key: "pm10", color: "#a855f7" },
-      ]);
+      for (const cfg of CHARTS) {
+        drawChart(cfg, seriesData);
+      }
     }
+
+    function bindChartHover(cfg) {
+      const canvas = document.getElementById(cfg.canvasId);
+      const handleMove = (ev) => {
+        const state = chartStates[cfg.canvasId];
+        if (!state || !state.hasData || !seriesData.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const n = seriesData.length;
+        let idx = 0;
+        if (n > 1) {
+          const ratio = Math.max(0, Math.min(1, (mx - state.pad.l) / state.cw));
+          idx = Math.round(ratio * (n - 1));
+        }
+        if (state.hoverIdx !== idx) {
+          state.hoverIdx = idx;
+          drawChart(cfg, seriesData);
+        }
+      };
+      const handleLeave = () => {
+        const state = chartStates[cfg.canvasId];
+        if (!state || state.hoverIdx == null) return;
+        state.hoverIdx = null;
+        drawChart(cfg, seriesData);
+      };
+      canvas.addEventListener("pointermove", handleMove);
+      canvas.addEventListener("pointerdown", handleMove);
+      canvas.addEventListener("pointerleave", handleLeave);
+      canvas.addEventListener("pointercancel", handleLeave);
+    }
+    for (const cfg of CHARTS) bindChartHover(cfg);
 
     async function fetchSeriesAndSummary() {
       const [rSer, rSum] = await Promise.all([
@@ -315,6 +453,9 @@
       const btn = ev.target.closest("button[data-range]");
       if (!btn) return;
       activeRange = btn.dataset.range;
+      for (const cfg of CHARTS) {
+        if (chartStates[cfg.canvasId]) chartStates[cfg.canvasId].hoverIdx = null;
+      }
       document.querySelectorAll("#rangeTabs .tab").forEach((b) => b.classList.toggle("active", b === btn));
       fetchSeriesAndSummary();
     });
