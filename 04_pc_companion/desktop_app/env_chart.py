@@ -38,6 +38,7 @@ COLOR_PANEL = "#1E293B"
 COLOR_BORDER = "#334155"
 COLOR_TEXT = "#E2E8F0"
 COLOR_MUTED = "#94A3B8"
+CURVE_LINE_WIDTH = 1.2
 
 # 各通道重启预热短缺口平滑连接上限（覆盖重启耗时 + 各自预热时长；超过该时长仍按断线处理）
 TRH_SMOOTH_GAP_MAX_SEC = 300.0  # 温湿度：3 min 预热 + 重启耗时
@@ -164,6 +165,7 @@ class EnvTrendChart(QWidget):
     export_requested = Signal()
     normalized_changed = Signal(bool)
 
+    DEFAULT_RANGE_HOURS = 8.0
     RANGES = [
         ("1H", 1.0),
         ("8H", 8.0),
@@ -172,7 +174,12 @@ class EnvTrendChart(QWidget):
         ("30D", 24.0 * 30),
     ]
 
-    def __init__(self, initial_hours: float = 24.0, initial_normalized: bool = False, parent=None) -> None:
+    def __init__(
+        self,
+        initial_hours: float = DEFAULT_RANGE_HOURS,
+        initial_normalized: bool = False,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._hours = initial_hours
         self._normalized = initial_normalized
@@ -216,7 +223,7 @@ class EnvTrendChart(QWidget):
         self._chk_humi = self._make_legend_check("湿度 (%RH)", COLOR_HUMI)
         self._chk_co2 = self._make_legend_check("CO₂ (ppm)", COLOR_CO2)
         self._chk_pm25 = self._make_legend_check("PM2.5 (µg/m³)", COLOR_PM25)
-        self._chk_pm10 = self._make_legend_check("PM10 (µg/m³)", COLOR_PM10)
+        self._chk_pm10 = self._make_legend_check("PM10 (µg/m³)", COLOR_PM10, checked=False)
 
         self._btn_norm = QPushButton("归一化 0-100%")
         self._btn_norm.setCheckable(True)
@@ -340,27 +347,27 @@ class EnvTrendChart(QWidget):
 
         # 五条折线（connect="finite" 保证 NaN 自动断线不补零；开启裁剪、峰值降采样与设备坐标缓存防悬停全量重绘）
         self._curve_temp = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_TEMP, width=1.6, cosmetic=True),
+            pen=pg.mkPen(COLOR_TEMP, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_humi = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_HUMI, width=1.5, cosmetic=True),
+            pen=pg.mkPen(COLOR_HUMI, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_co2 = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_CO2, width=1.6, cosmetic=True),
+            pen=pg.mkPen(COLOR_CO2, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_pm25 = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_PM25, width=1.6, cosmetic=True),
+            pen=pg.mkPen(COLOR_PM25, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_pm10 = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_PM10, width=1.5, cosmetic=True),
+            pen=pg.mkPen(COLOR_PM10, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
@@ -372,22 +379,22 @@ class EnvTrendChart(QWidget):
 
         # 归一化模式下复用的额外曲线（放在主 ViewBox 上）
         self._curve_humi_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_HUMI, width=1.5, cosmetic=True),
+            pen=pg.mkPen(COLOR_HUMI, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_co2_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_CO2, width=1.6, cosmetic=True),
+            pen=pg.mkPen(COLOR_CO2, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_pm25_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_PM25, width=1.6, cosmetic=True),
+            pen=pg.mkPen(COLOR_PM25, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
         self._curve_pm10_norm = pg.PlotDataItem(
-            pen=pg.mkPen(COLOR_PM10, width=1.5, cosmetic=True),
+            pen=pg.mkPen(COLOR_PM10, width=CURVE_LINE_WIDTH, cosmetic=True),
             connect="finite",
             skipFiniteCheck=False,
         )
@@ -465,9 +472,9 @@ class EnvTrendChart(QWidget):
             f"QPushButton:checked {{ background: #0F766E; color: #FFFFFF; border-color: #14B8A6; }}"
         )
 
-    def _make_legend_check(self, text: str, color: str) -> QCheckBox:
+    def _make_legend_check(self, text: str, color: str, *, checked: bool = True) -> QCheckBox:
         chk = QCheckBox(text)
-        chk.setChecked(True)
+        chk.setChecked(checked)
         chk.setCursor(Qt.CursorShape.PointingHandCursor)
         chk.setStyleSheet(
             f"QCheckBox {{ color: {color}; font-size: 12px; font-weight: 600; spacing: 5px; }}"
@@ -482,9 +489,9 @@ class EnvTrendChart(QWidget):
             btn.setChecked(is_cur)
             if is_cur:
                 matched = True
-        if not matched and 24.0 in self._range_buttons:
-            self._hours = 24.0
-            self._range_buttons[24.0].setChecked(True)
+        if not matched and self.DEFAULT_RANGE_HOURS in self._range_buttons:
+            self._hours = self.DEFAULT_RANGE_HOURS
+            self._range_buttons[self.DEFAULT_RANGE_HOURS].setChecked(True)
 
     DEFAULT_HOVER_HINT = "移动鼠标至曲线上方查看精确数值（离线时段自动断线，不补零）"
 

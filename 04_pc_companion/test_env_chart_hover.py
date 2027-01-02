@@ -19,11 +19,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+from app_config import AppConfig
 from desktop_app.env_chart import (
+    CURVE_LINE_WIDTH,
     TRH_SMOOTH_GAP_MAX_SEC,
     EnvTrendChart,
     smooth_bridge_short_gaps,
 )
+from desktop_app.main_window import MainWindow
 from env_store import EnvStore, unix_to_local2000
 from protocol import EnvBacklogRecord, EnvSyncTier, EnvTelemetry
 
@@ -410,6 +413,58 @@ class TestApp03AndApp09(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(np25y[(np25x >= base) & (np25x <= base + 40)])))
             finally:
                 store.close()
+
+    def test_default_8h_range_and_thin_curve_pens(self) -> None:
+        # 1. 配置默认区间为 8H，组件默认及无效值回退均为 8H
+        self.assertAlmostEqual(AppConfig().chart_range_hours, 8.0)
+
+        chart_default = EnvTrendChart()
+        self.assertAlmostEqual(chart_default.current_hours, 8.0)
+        self.assertTrue(chart_default._range_buttons[8.0].isChecked())
+        self.assertFalse(chart_default._range_buttons[24.0].isChecked())
+
+        chart_fallback = EnvTrendChart(initial_hours=999.0)
+        self.assertAlmostEqual(chart_fallback.current_hours, 8.0)
+        self.assertTrue(chart_fallback._range_buttons[8.0].isChecked())
+
+        # 2. 进入主窗口时即使旧配置记录了 24H，仍默认展示 8H
+        with tempfile.TemporaryDirectory() as td:
+            store = EnvStore(Path(td) / "env.db")
+            win = MainWindow(AppConfig(chart_range_hours=24.0), store)
+            try:
+                self.assertAlmostEqual(win._chart.current_hours, 8.0)
+                self.assertTrue(win._chart._range_buttons[8.0].isChecked())
+            finally:
+                win.shutdown_jobs()
+                win.close()
+                store.close()
+
+        # 3. 默认不勾选 PM10，其余指标勾选且对应曲线可见性一致
+        self.assertTrue(chart_default._chk_temp.isChecked())
+        self.assertTrue(chart_default._chk_humi.isChecked())
+        self.assertTrue(chart_default._chk_co2.isChecked())
+        self.assertTrue(chart_default._chk_pm25.isChecked())
+        self.assertFalse(chart_default._chk_pm10.isChecked())
+        self.assertFalse(chart_default._curve_pm10.isVisible())
+        self.assertFalse(chart_default._curve_pm10_norm.isVisible())
+        self.assertTrue(chart_default._axis_pm.isVisible())
+
+        # 4. 全部 5 条指标折线（含归一化曲线）均使用更细线宽 (1.2)
+        self.assertAlmostEqual(CURVE_LINE_WIDTH, 1.2, places=3)
+        for curve in (
+            chart_default._curve_temp,
+            chart_default._curve_humi,
+            chart_default._curve_co2,
+            chart_default._curve_pm25,
+            chart_default._curve_pm10,
+            chart_default._curve_humi_norm,
+            chart_default._curve_co2_norm,
+            chart_default._curve_pm25_norm,
+            chart_default._curve_pm10_norm,
+        ):
+            pen = curve.opts["pen"]
+            self.assertAlmostEqual(pen.widthF(), CURVE_LINE_WIDTH, places=3)
+            self.assertTrue(pen.isCosmetic())
 
 
 if __name__ == "__main__":

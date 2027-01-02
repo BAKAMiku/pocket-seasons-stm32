@@ -50,7 +50,7 @@ class AppConfig:
     cert_file: str = ""
     key_file: str = ""
     tls_server_name: str = ""
-    chart_range_hours: float = 24.0
+    chart_range_hours: float = 8.0
     chart_normalized: bool = False
     minimize_to_tray_on_close: bool = True
 

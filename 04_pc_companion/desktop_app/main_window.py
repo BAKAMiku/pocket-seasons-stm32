@@ -338,9 +338,9 @@ class MainWindow(QMainWindow):
         self._relayout_kpi_cards(wide=False)
         root.addLayout(self._kpi_grid)
 
-        # 3. 趋势图
+        # 3. 趋势图（每次进入应用默认展示 8H 区间）
         self._chart = EnvTrendChart(
-            initial_hours=config.chart_range_hours,
+            initial_hours=EnvTrendChart.DEFAULT_RANGE_HOURS,
             initial_normalized=config.chart_normalized,
         )
         self._chart.range_changed.connect(self._on_range_changed)
