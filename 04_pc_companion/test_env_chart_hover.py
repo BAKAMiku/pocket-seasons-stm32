@@ -24,19 +24,26 @@ from env_store import EnvStore, unix_to_local2000
 from protocol import EnvBacklogRecord, EnvSyncTier, EnvTelemetry
 
 
-def _make_tel(co2: int | None = 600, temp_c: float | None = 22.0, humi_rh: float | None = 50.0) -> EnvTelemetry:
+def _make_tel(
+    co2: int | None = 600,
+    temp_c: float | None = 22.0,
+    humi_rh: float | None = 50.0,
+    pm25: int | None = None,
+    pm10: int | None = None,
+) -> EnvTelemetry:
     co2_v = co2 is not None
     trh_v = temp_c is not None and humi_rh is not None
-    status = (0x02 if co2_v else 0) | (0x04 if trh_v else 0)
+    pm_v = pm25 is not None or pm10 is not None
+    status = (0x01 if pm_v else 0) | (0x02 if co2_v else 0) | (0x04 if trh_v else 0)
     return EnvTelemetry(
         ver=1,
         status=status,
-        pm_valid=False,
+        pm_valid=pm_v,
         co2_valid=co2_v,
         trh_valid=trh_v,
         is_demo=False,
-        pm25=None,
-        pm10=None,
+        pm25=pm25,
+        pm10=pm10,
         co2_ppm=co2,
         temp_c=temp_c,
         humi_rh=humi_rh,
@@ -203,6 +210,57 @@ class TestApp03AndApp09(unittest.TestCase):
                 chart.set_series(empty_s, window_end_ts=float(base + 1000999))
                 self.assertEqual(chart._hover_label.text(), EnvTrendChart.DEFAULT_HOVER_HINT)
                 self.assertFalse(chart._vline.isVisible())
+            finally:
+                store.close()
+
+    def test_pm25_pm10_chart_aggregation_hover_and_pm_only(self) -> None:
+        base = 1800000000
+        with tempfile.TemporaryDirectory() as td:
+            store = EnvStore(Path(td) / "env.db")
+            try:
+                # PM-only 样本（CO2/温湿度无效），含合法 0 ug/m3 与正常值
+                store.insert_telemetry(_make_tel(co2=None, temp_c=None, humi_rh=None, pm25=0, pm10=12), ts=base + 5)
+                store.insert_telemetry(_make_tel(co2=None, temp_c=None, humi_rh=None, pm25=20, pm10=32), ts=base + 65)
+                # 间隔 > 30s 断线后再写入全通道样本
+                store.insert_telemetry(_make_tel(co2=650, temp_c=23.5, humi_rh=48.0, pm25=38, pm10=54), ts=base + 185)
+
+                chart = EnvTrendChart(initial_hours=24.0, initial_normalized=False)
+                s24 = store.query_range(base, base + 300, bucket_sec=0)
+                self.assertEqual(len(s24.pm25_ug), len(s24.timestamps))
+                self.assertEqual(len(s24.pm10_ug), len(s24.timestamps))
+                chart.set_series(s24, window_end_ts=float(base + 300))
+
+                # PM-only 点不被误判为缺口，悬停显示合法 0 µg/m³ 与 12 µg/m³
+                txt_pm_only = chart.hover_at_timestamp(base + 5, px_to_sec=5.0)
+                self.assertNotIn("无采样数据", txt_pm_only)
+                self.assertIn("PM2.5：0 µg/m³", txt_pm_only)
+                self.assertIn("PM10：12 µg/m³", txt_pm_only)
+
+                # 底部统计包含 PM2.5 与 PM10
+                stats_txt = chart._stats_label.text()
+                self.assertIn("PM2.5", stats_txt)
+                self.assertIn("PM10", stats_txt)
+
+                # 300s 等权聚合：三分钟均值为 (0+20+38)/3 和 (12+32+54)/3
+                s300 = store.query_range(base, base + 299, bucket_sec=300)
+                self.assertEqual(len(s300.pm25_ug), 1)
+                self.assertAlmostEqual(s300.pm25_ug[0], (0 + 20 + 38) / 3.0, places=3)
+                self.assertAlmostEqual(s300.pm10_ug[0], (12 + 32 + 54) / 3.0, places=3)
+                self.assertEqual(s300.valid_minutes_pm[0], 3)
+
+                # 归一化模式下悬停仍保留原始 µg/m³ 单位
+                chart._on_norm_toggled(True)
+                txt_norm = chart.hover_at_timestamp(base + 185, px_to_sec=5.0)
+                self.assertIn("PM2.5：38 µg/m³", txt_norm)
+                self.assertIn("PM10：54 µg/m³", txt_norm)
+
+                # 取消勾选 PM2.5 和 PM10 时隐藏 PM 纵轴
+                chart._on_norm_toggled(False)
+                chart._chk_pm25.setChecked(False)
+                chart._chk_pm10.setChecked(False)
+                self.assertFalse(chart._axis_pm.isVisible())
+                chart._chk_pm25.setChecked(True)
+                self.assertTrue(chart._axis_pm.isVisible())
             finally:
                 store.close()
 

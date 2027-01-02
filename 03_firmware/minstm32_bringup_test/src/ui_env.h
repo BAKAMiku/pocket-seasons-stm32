@@ -8,6 +8,7 @@ void envUiInit();
 void envUiCycleTrendChannel();
 void envUiToggleDiagMode();
 void envUiSetDiagMode(bool enable);
+bool envUiIsDiagMode();
 bool envUiHandleTouch(uint16_t x, uint16_t y);
 
 void envUiDrawStatic(bool pcOnline);

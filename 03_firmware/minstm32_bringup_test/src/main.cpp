@@ -18,6 +18,7 @@
 #include "env_backlog.h"
 #include "ir_receiver.h"
 #include "lcd_driver.h"
+#include "pms5003_driver.h"
 #include "protocol_cdc.h"
 #include "rtc_clock.h"
 #include "scd40_driver.h"
@@ -37,7 +38,7 @@
 // ===================== 1. 硬件引脚与版本定义 =====================
 constexpr uint8_t FW_MAJOR = 2;
 constexpr uint8_t FW_MINOR = 9;
-constexpr uint8_t FW_PATCH = 6; // + dual-tier SRAM env backlog & 0x0C/0x87 stop-and-wait sync
+constexpr uint8_t FW_PATCH = 7; // + PMS5003 RX-only PA3/PA4 driver, 30s warmup/sleep & PM backlog
 
 constexpr uint32_t PIN_LED_RED   = PA8;  // LED0 红灯（低电平亮）-> 常灭
 constexpr uint32_t PIN_LED_GREEN = PD2;  // LED1 绿灯（低电平亮）-> 1 秒慢闪
@@ -86,6 +87,7 @@ struct AppState {
 
 static AppState g_app;
 static Scd40Driver g_scd40;
+static Pms5003Driver g_pms5003;
 static env_backlog::EnvBacklogManager g_envBacklog;
 static ir_nec::RepeatThrottle g_irVolThrottle;
 static bool     g_irRedLedActive  = false;
@@ -264,20 +266,22 @@ static void sendIrPulses(Stream& port) {
 static void sendCurrentEnvTelemetry(Stream& port) {
     const env_core::EnvSnapshot& snap = g_scd40.core().snapshot();
     uint8_t status = 0;
-    if (snap.pm.state == env_core::ENV_OK) {
-        status |= ps_proto::ENV_STATUS_PM_VALID;
-    }
-    if (snap.co2.state == env_core::ENV_OK) {
-        status |= ps_proto::ENV_STATUS_CO2_VALID;
-    }
-    if (snap.trH.state == env_core::ENV_OK) {
-        status |= ps_proto::ENV_STATUS_TRH_VALID;
-    }
-    if (snap.demoMode) {
-        status |= ps_proto::ENV_STATUS_DEMO;
-    }
+    bool pmOk  = (snap.pm.state == env_core::ENV_OK);
+    bool co2Ok = (snap.co2.state == env_core::ENV_OK);
+    bool trhOk = (snap.trH.state == env_core::ENV_OK);
+    if (pmOk)  status |= ps_proto::ENV_STATUS_PM_VALID;
+    if (co2Ok) status |= ps_proto::ENV_STATUS_CO2_VALID;
+    if (trhOk) status |= ps_proto::ENV_STATUS_TRH_VALID;
+    if (snap.demoMode) status |= ps_proto::ENV_STATUS_DEMO;
     ps_proto::sendEnvTelemetry(
-        port, g_txSeq, status, snap.pm25Ug, snap.pm10Ug, snap.co2Ppm, snap.tempX10, snap.humiX10);
+        port,
+        g_txSeq,
+        status,
+        pmOk  ? snap.pm25Ug  : 0U,
+        pmOk  ? snap.pm10Ug  : 0U,
+        co2Ok ? snap.co2Ppm  : 0U,
+        trhOk ? snap.tempX10 : 0,
+        trhOk ? snap.humiX10 : 0U);
 }
 
 static void syncTopStatusIcons() {
@@ -788,6 +792,7 @@ void setup() {
     tankBattleInit();
     tetrisInit();
     g_scd40.init(millis());
+    g_pms5003.init(g_scd40.core(), millis());
     irReceiverInit();
 
     pinMode(PIN_KEY0, INPUT_PULLUP);
@@ -856,40 +861,57 @@ void loop() {
     pollTransport(Serial1, g_uartParser, ps_proto::PortId::PORT_UART, now);
 
     // 1.5 本地环境传感器全页独立后台采集（不依赖 PC 与当前页面）
-    //     仅在出现真实新采样时间戳 (sampleMs 变化) 时写入双层离线补传环，绝不因错误/UI刷新重复入环
-    static uint32_t s_lastBacklogSampleMs = 0;
-    static bool     s_hasBacklogSampleMs  = false;
-    static uint32_t s_lastBacklogTickMs   = 0;
+    //     仅在出现真实新采样时间戳 (sampleMs 变化) 时写入双层离线补传环，绝不因错误/UI刷新重复入环；
+    //     当 SCD40 暂时无效时，仅 PM 有效也按 5 秒节流独立入环补传。
+    static uint32_t s_lastCo2SampleMs    = 0;
+    static uint32_t s_lastTrhSampleMs    = 0;
+    static uint32_t s_lastPmSampleMs     = 0;
+    static uint32_t s_lastBacklogIngestMs = 0;
+    static bool     s_hasBacklogIngested = false;
+    static uint32_t s_lastBacklogTickMs  = 0;
     if (g_scd40.poll(now)) {
+        g_app.envDirty = true;
+    }
+    if (g_pms5003.poll(now)) {
         g_app.envDirty = true;
     }
     {
         const env_core::EnvSnapshot& es = g_scd40.core().snapshot();
-        uint32_t latestSampleMs = es.co2.sampleMs;
-        if (es.trH.sampleMs != 0 && (!s_hasBacklogSampleMs || es.trH.sampleMs != s_lastBacklogSampleMs)) {
-            latestSampleMs = es.trH.sampleMs;
-        }
-        bool hasAnyOk = (es.co2.state == env_core::ENV_OK) ||
-                        (es.trH.state == env_core::ENV_OK) ||
-                        (es.pm.state == env_core::ENV_OK);
-        if (hasAnyOk && latestSampleMs != 0 &&
-            (!s_hasBacklogSampleMs || latestSampleMs != s_lastBacklogSampleMs)) {
-            s_lastBacklogSampleMs = latestSampleMs;
-            s_hasBacklogSampleMs  = true;
+        bool co2Ok = (es.co2.state == env_core::ENV_OK);
+        bool trhOk = (es.trH.state == env_core::ENV_OK);
+        bool pmOk  = (es.pm.state  == env_core::ENV_OK);
+
+        bool co2Fresh = co2Ok && (es.co2.sampleMs != 0) && (es.co2.sampleMs != s_lastCo2SampleMs);
+        bool trhFresh = trhOk && (es.trH.sampleMs != 0) && (es.trH.sampleMs != s_lastTrhSampleMs);
+        bool pmFresh  = pmOk  && (es.pm.sampleMs  != 0) && (es.pm.sampleMs  != s_lastPmSampleMs);
+
+        bool scdHealthy = co2Ok || trhOk;
+        uint32_t pmFallbackGapMs = scdHealthy ? (env_core::DEFAULT_PERIOD_MS + 2000UL)
+                                              : env_core::DEFAULT_PERIOD_MS;
+        bool shouldIngest = (co2Fresh || trhFresh) ||
+                            (pmFresh && (!s_hasBacklogIngested ||
+                                         (uint32_t)(now - s_lastBacklogIngestMs) >= pmFallbackGapMs));
+        if (shouldIngest) {
+            if (co2Fresh) s_lastCo2SampleMs = es.co2.sampleMs;
+            if (trhFresh) s_lastTrhSampleMs = es.trH.sampleMs;
+            if (pmFresh)  s_lastPmSampleMs  = es.pm.sampleMs;
+            s_lastBacklogIngestMs = now;
+            s_hasBacklogIngested  = true;
+
             uint8_t st = 0;
-            if (es.pm.state == env_core::ENV_OK)  st |= ps_proto::ENV_STATUS_PM_VALID;
-            if (es.co2.state == env_core::ENV_OK) st |= ps_proto::ENV_STATUS_CO2_VALID;
-            if (es.trH.state == env_core::ENV_OK) st |= ps_proto::ENV_STATUS_TRH_VALID;
-            if (es.demoMode)                      st |= ps_proto::ENV_STATUS_DEMO;
+            if (pmOk)  st |= ps_proto::ENV_STATUS_PM_VALID;
+            if (co2Ok) st |= ps_proto::ENV_STATUS_CO2_VALID;
+            if (trhOk) st |= ps_proto::ENV_STATUS_TRH_VALID;
+            if (es.demoMode) st |= ps_proto::ENV_STATUS_DEMO;
             g_envBacklog.ingestMeasurement(
                 rtcClockGetCounter(),
                 rtcClockIsSynced(),
                 st,
-                es.pm25Ug,
-                es.pm10Ug,
-                es.co2Ppm,
-                es.tempX10,
-                es.humiX10);
+                pmOk  ? es.pm25Ug  : 0U,
+                pmOk  ? es.pm10Ug  : 0U,
+                co2Ok ? es.co2Ppm  : 0U,
+                trhOk ? es.tempX10 : 0,
+                trhOk ? es.humiX10 : 0U);
         } else if ((uint32_t)(now - s_lastBacklogTickMs) >= 1000UL) {
             s_lastBacklogTickMs = now;
             g_envBacklog.tickClock(rtcClockGetCounter(), rtcClockIsSynced());
@@ -1108,7 +1130,11 @@ void loop() {
             k0EnvStableLow = k0Low;
             if (k0EnvStableLow) {
                 noteUserActivity(now);
-                envUiCycleTrendChannel();
+                if (g_app.debugMode && envUiIsDiagMode()) {
+                    g_pms5003.setSleeping(!g_pms5003.isSleeping(), now);
+                } else {
+                    envUiCycleTrendChannel();
+                }
                 g_app.envDirty = true;
             }
         }

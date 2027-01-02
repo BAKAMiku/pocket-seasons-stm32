@@ -65,15 +65,145 @@ def format_wall_datetime(ts: int, include_date: bool = True) -> str:
 
 
 def co2_live_level(co2_ppm: Optional[int]) -> Tuple[str, str]:
+    """GB/T 18883-2022《室内空气质量标准》CO2 分级（标准限值 <= 1000 ppm）。"""
     if co2_ppm is None:
         return "无效", "#64748B"
-    if co2_ppm < 800:
+    if co2_ppm <= 1000:
         return "空气优", "#22C55E"
-    if co2_ppm < 1200:
+    if co2_ppm <= 1500:
         return "空气良", "#84CC16"
-    if co2_ppm < 2000:
-        return "偏高 · 建议通风", "#F59E0B"
-    return "过高 · 请立即通风", "#EF4444"
+    if co2_ppm <= 2000:
+        return "轻度污染", "#F59E0B"
+    return "中度污染", "#F97316"
+
+
+def pm25_live_level(pm25: Optional[int]) -> Tuple[str, str]:
+    """GB 3095-2012 / HJ 633-2012 PM2.5 24h 分指数分级。"""
+    if pm25 is None:
+        return "预热/无效", "#64748B"
+    if pm25 <= 35:
+        return "优", "#22C55E"
+    if pm25 <= 75:
+        return "良", "#84CC16"
+    if pm25 <= 115:
+        return "轻度污染", "#F59E0B"
+    if pm25 <= 150:
+        return "中度污染", "#F97316"
+    if pm25 <= 250:
+        return "重度污染", "#EF4444"
+    return "严重污染", "#991B1B"
+
+
+def _co2_gb_grade(co2_ppm: int) -> int:
+    # GB/T 18883-2022: <=1000 ppm 达标(优); 1001..1500 良; 1501..2000 轻度污染; >2000 中度污染
+    if co2_ppm <= 1000:
+        return 0
+    if co2_ppm <= 1500:
+        return 1
+    if co2_ppm <= 2000:
+        return 2
+    return 3
+
+
+def _pm25_gb_grade(pm25: int) -> int:
+    # GB 3095-2012 / HJ 633-2012 (24h 平均断点): 35 / 75 / 115 / 150 / 250 ug/m3
+    if pm25 <= 35:
+        return 0
+    if pm25 <= 75:
+        return 1
+    if pm25 <= 115:
+        return 2
+    if pm25 <= 150:
+        return 3
+    if pm25 <= 250:
+        return 4
+    return 5
+
+
+def _pm10_gb_grade(pm10: int) -> int:
+    # GB 3095-2012 / HJ 633-2012 (24h 平均断点): 50 / 150 / 250 / 350 / 420 ug/m3
+    if pm10 <= 50:
+        return 0
+    if pm10 <= 150:
+        return 1
+    if pm10 <= 250:
+        return 2
+    if pm10 <= 350:
+        return 3
+    if pm10 <= 420:
+        return 4
+    return 5
+
+
+_GB_GRADES: Tuple[Tuple[str, str, str], ...] = (
+    ("空气优", "优", "#22C55E"),      # 一级：绿 (HJ 633-2012)
+    ("空气良", "良", "#EAB308"),      # 二级：黄 (HJ 633-2012)
+    ("轻度污染", "轻度污染", "#F97316"),  # 三级：橙 (HJ 633-2012)
+    ("中度污染", "中度污染", "#EF4444"),  # 四级：红 (HJ 633-2012)
+    ("重度污染", "重度污染", "#A855F7"),  # 五级：紫 (HJ 633-2012)
+    ("严重污染", "严重污染", "#C81E4E"),  # 六级：褐红/酒红 (HJ 633-2012 暗色适配)
+)
+
+
+def co2_gb_color(co2_ppm: Optional[int], default_color: str = "#94A3B8") -> str:
+    """按 GB/T 18883-2022 分级返回 CO2 数字颜色（与 HJ 633-2012 色阶统一）。"""
+    if co2_ppm is None:
+        return default_color
+    return _GB_GRADES[_co2_gb_grade(int(co2_ppm))][2]
+
+
+def pm25_gb_color(pm25: Optional[int], default_color: str = "#94A3B8") -> str:
+    """按 GB 3095-2012 / HJ 633-2012 六级标准返回 PM2.5 数字颜色。"""
+    if pm25 is None:
+        return default_color
+    return _GB_GRADES[_pm25_gb_grade(int(pm25))][2]
+
+
+def pm10_gb_color(pm10: Optional[int], default_color: str = "#94A3B8") -> str:
+    """按 GB 3095-2012 / HJ 633-2012 六级标准返回 PM10 数字颜色。"""
+    if pm10 is None:
+        return default_color
+    return _GB_GRADES[_pm10_gb_grade(int(pm10))][2]
+
+
+def gb_air_quality_level(
+    co2_ppm: Optional[int],
+    pm25: Optional[int],
+    pm10: Optional[int],
+) -> Tuple[str, str, str]:
+    """
+    综合空气质量国标判定（木桶效应/首要污染物原则）：
+      - CO2：GB/T 18883-2022（<=1000 ppm 优，<=1500 良，<=2000 轻度污染，>2000 中度污染）
+      - PM2.5 / PM10：GB 3095-2012 & HJ 633-2012 六级标准
+    返回 (展示标签, 颜色, 悬停说明)。
+    """
+    items: list[Tuple[str, int, str]] = []
+    if co2_ppm is not None:
+        g = _co2_gb_grade(int(co2_ppm))
+        items.append(("CO₂", g, f"CO₂：{int(co2_ppm)} ppm（{_GB_GRADES[g][1]}，国标限值 ≤1000）"))
+    if pm25 is not None:
+        g = _pm25_gb_grade(int(pm25))
+        items.append(("PM2.5", g, f"PM2.5：{int(pm25)} µg/m³（{_GB_GRADES[g][1]}，一级 ≤35 / 二级 ≤75）"))
+    if pm10 is not None:
+        g = _pm10_gb_grade(int(pm10))
+        items.append(("PM10", g, f"PM10：{int(pm10)} µg/m³（{_GB_GRADES[g][1]}，一级 ≤50 / 二级 ≤150）"))
+
+    if not items:
+        return "无效", "#64748B", "依据 GB/T 18883-2022 与 GB 3095-2012：暂无有效空气质量通道"
+
+    worst = max(g for _, g, _ in items)
+    base_label, _, color = _GB_GRADES[worst]
+    if worst == 0:
+        label = base_label
+    else:
+        primaries = [name for name, g, _ in items if g == worst]
+        label = f"{base_label} · {'/'.join(primaries)}"
+
+    tip_lines = [
+        "综合空气质量（依据 GB/T 18883-2022 & GB 3095-2012 / HJ 633-2012）",
+        *[desc for _, _, desc in items],
+    ]
+    return label, color, "\n".join(tip_lines)
 
 
 @dataclass
@@ -95,6 +225,15 @@ class EnvCardView:
     humi_sub: str
     freshness: ChannelFreshness
     is_demo: bool = False
+    co2_rich_text: str = ""
+    pm_text: str = "--"
+    pm_rich_text: str = ""
+    pm_sub: str = "等待设备上报"
+    pm_badge: str = ""
+    pm_badge_color: str = "#334155"
+    air_badge: str = "等待数据"
+    air_badge_color: str = "#64748B"
+    air_tooltip: str = "依据 GB/T 18883-2022 与 GB 3095-2012：等待设备上报"
 
 
 @dataclass
@@ -145,8 +284,11 @@ class DisplayStateModel:
             "co2_ppm": latest.get("co2_ppm"),
             "temp_c": latest.get("temp_c"),
             "humi_rh": latest.get("humi_rh"),
+            "pm25": latest.get("pm25"),
+            "pm10": latest.get("pm10"),
             "co2_valid": latest.get("co2_ppm") is not None,
             "trh_valid": (latest.get("temp_c") is not None and latest.get("humi_rh") is not None),
+            "pm_valid": (latest.get("pm25") is not None or latest.get("pm10") is not None),
         }
         self._env_wall_ts = int(latest["ts"])
         self._env_rx_mono = None
@@ -168,8 +310,11 @@ class DisplayStateModel:
             "co2_ppm": env.co2_ppm if env.co2_valid else None,
             "temp_c": env.temp_c if env.trh_valid else None,
             "humi_rh": env.humi_rh if env.trh_valid else None,
+            "pm25": env.pm25 if env.pm_valid else None,
+            "pm10": env.pm10 if env.pm_valid else None,
             "co2_valid": bool(env.co2_valid),
             "trh_valid": bool(env.trh_valid),
+            "pm_valid": bool(env.pm_valid),
         }
         self._env_wall_ts = int(wall_ts)
         self._env_rx_mono = self._clock()
@@ -236,45 +381,91 @@ class DisplayStateModel:
                 humi_text="--",
                 humi_sub=fresh.label,
                 freshness=fresh,
+                pm_text="--",
+                pm_sub=fresh.label,
+                pm_badge="",
+                pm_badge_color="#334155",
+                air_badge="等待数据",
+                air_badge_color="#64748B",
+                air_tooltip="依据 GB/T 18883-2022 与 GB 3095-2012：等待设备上报",
             )
 
         co2 = val["co2_ppm"]
         temp_c = val["temp_c"]
         humi_rh = val["humi_rh"]
+        pm25 = val.get("pm25")
+        pm10 = val.get("pm10")
         co2_valid = val["co2_valid"]
         trh_valid = val["trh_valid"]
+        pm_valid = bool(val.get("pm_valid", False))
 
         co2_txt = str(co2) if (co2_valid and co2 is not None) else "--"
         temp_txt = f"{temp_c:.1f}" if (trh_valid and temp_c is not None) else "--"
         humi_txt = f"{humi_rh:.1f}" if (trh_valid and humi_rh is not None) else "--"
+        if pm_valid and pm25 is not None and pm10 is not None:
+            pm_txt = f"{pm25} / {pm10}"
+        elif pm_valid and pm25 is not None:
+            pm_txt = f"{pm25} / --"
+        else:
+            pm_txt = "--"
 
         save_warn = ""
         if not self.storage.healthy and fresh.state == "live":
             save_warn = f" · 未保存({self.storage.unsaved_count})"
 
+        co2_rich_txt = ""
+        pm_rich_txt = ""
         if fresh.state == "live":
             t_s = format_wall_datetime(self._env_wall_ts, include_date=False)
             if self._env_is_demo:
                 badge, bcol = "DEMO", "#7C3AED"
+                pm_badge, pm_bcol = "DEMO", "#7C3AED"
+                air_badge, air_bcol, air_tip = "DEMO", "#7C3AED", "当前为演示数据（不计入真实历史）"
                 sub_common = f"演示值 · {t_s}（不入真实库）"
             else:
+                air_badge, air_bcol, air_tip = gb_air_quality_level(
+                    co2 if co2_valid else None,
+                    pm25 if pm_valid else None,
+                    pm10 if pm_valid else None,
+                )
+                badge, bcol = air_badge, air_bcol
+                pm_badge, pm_bcol = pm25_live_level(pm25 if pm_valid else None)
                 if co2_valid and co2 is not None:
-                    badge, bcol = co2_live_level(co2)
-                else:
-                    badge, bcol = "无效", "#64748B"
+                    co2_rich_txt = f"<span style='color:{co2_gb_color(co2)};'>{co2}</span>"
+                if pm_valid and (pm25 is not None or pm10 is not None):
+                    p25_html = (
+                        f"<span style='color:{pm25_gb_color(pm25)};'>{pm25}</span>"
+                        if pm25 is not None
+                        else "<span style='color:#94A3B8;'>--</span>"
+                    )
+                    p10_html = (
+                        f"<span style='color:{pm10_gb_color(pm10)};'>{pm10}</span>"
+                        if pm10 is not None
+                        else "<span style='color:#94A3B8;'>--</span>"
+                    )
+                    pm_rich_txt = f"{p25_html}<span style='color:#94A3B8;'> / </span>{p10_html}"
                 sub_common = f"实时 · {t_s}{save_warn}"
             co2_sub = sub_common if co2_valid else f"传感器预热/无效 · {t_s}"
             trh_sub = sub_common if trh_valid else f"无效 · {t_s}"
+            pm_sub = sub_common if pm_valid else f"预热/休眠中 · {t_s}"
         elif fresh.state == "stale":
             dt_s = format_wall_datetime(self._env_wall_ts, include_date=True)
             badge, bcol = "已过期", "#B45309"
+            pm_badge, pm_bcol = "已过期", "#B45309"
+            air_badge, air_bcol = "已过期", "#B45309"
+            air_tip = f"环境上报已过期（{int(fresh.age_sec or 0)}s）· 最近记录 {dt_s}"
             co2_sub = f"已过期（{int(fresh.age_sec or 0)}s）· {dt_s}"
             trh_sub = co2_sub
+            pm_sub = co2_sub
         else:
             dt_s = format_wall_datetime(self._env_wall_ts, include_date=True)
             badge, bcol = "历史值", "#475569"
+            pm_badge, pm_bcol = "历史值", "#475569"
+            air_badge, air_bcol = "历史值", "#475569"
+            air_tip = f"当前展示历史记录 · {dt_s}（非实时空气质量评价）"
             co2_sub = f"历史值 · {dt_s}"
             trh_sub = co2_sub
+            pm_sub = co2_sub
 
         return EnvCardView(
             co2_text=co2_txt,
@@ -287,6 +478,15 @@ class DisplayStateModel:
             humi_sub=trh_sub,
             freshness=fresh,
             is_demo=self._env_is_demo,
+            co2_rich_text=co2_rich_txt,
+            pm_text=pm_txt,
+            pm_rich_text=pm_rich_txt,
+            pm_sub=pm_sub,
+            pm_badge=pm_badge,
+            pm_badge_color=pm_bcol,
+            air_badge=air_badge,
+            air_badge_color=air_bcol,
+            air_tooltip=air_tip,
         )
 
     def get_mcu_view(self) -> McuCardView:
@@ -360,10 +560,11 @@ class DisplayStateModel:
             t_s = f"{ev.temp_text}°C" if ev.temp_text != "--" else "--"
             h_s = f"{ev.humi_text}%" if ev.humi_text != "--" else "--"
             c_s = f"{ev.co2_text} ppm" if ev.co2_text != "--" else "--"
+            pm_s = f" | PM {ev.pm_text} µg/m³" if ev.pm_text != "--" else ""
             tag = "实时" if ev.freshness.state == "live" else ("已过期" if ev.freshness.state == "stale" else "历史值")
             if ev.is_demo and ev.freshness.state == "live":
                 tag = "DEMO"
-            lines.append(f"[{tag}] 温度 {t_s} | 湿度 {h_s} | CO₂ {c_s}")
+            lines.append(f"[{tag}] 温度 {t_s} | 湿度 {h_s} | CO₂ {c_s}{pm_s}")
             if ev.freshness.state != "live" and self._env_wall_ts is not None:
                 lines.append(f"记录时间：{format_wall_datetime(self._env_wall_ts, include_date=True)}")
         else:

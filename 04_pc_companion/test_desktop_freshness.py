@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 from app_config import AppConfig
 from backfill_client import BackfillSummary
 from companion_engine import ConnectionSnapshot
-from desktop_app.display_state import DisplayStateModel
+from desktop_app.display_state import DisplayStateModel, gb_air_quality_level
 from desktop_app.main_window import MainWindow
 from env_store import EnvStore
 from protocol import EnvTelemetry, McuStatus
@@ -148,6 +148,88 @@ class TestDesktopFreshness(unittest.TestCase):
                     )
                     self.assertEqual(model.mcu_freshness().state, "unsupported")
                     self.assertEqual(model.get_mcu_view().rtc_badge, "不支持")
+                finally:
+                    win.shutdown_jobs()
+                    win.close()
+            finally:
+                store.close()
+
+    def test_gb_merged_air_quality_and_header_pill(self) -> None:
+        # 全通道达标 -> 空气优 (CO2 <= 1000, PM2.5 <= 35, PM10 <= 50)
+        lbl, _, tip = gb_air_quality_level(1000, 35, 50)
+        self.assertEqual(lbl, "空气优")
+        self.assertIn("GB/T 18883-2022", tip)
+        self.assertIn("GB 3095-2012", tip)
+
+        # CO2 良 (1001..1500), PM 优 -> 空气良 · CO₂
+        lbl, _, _ = gb_air_quality_level(1200, 20, 30)
+        self.assertEqual(lbl, "空气良 · CO₂")
+
+        # PM2.5 轻度污染 (76..115) 拖低整体 -> 轻度污染 · PM2.5
+        lbl, _, _ = gb_air_quality_level(600, 90, 100)
+        self.assertEqual(lbl, "轻度污染 · PM2.5")
+
+        # PM10 严重污染 (> 420) 成为首要污染物
+        lbl, _, _ = gb_air_quality_level(700, 120, 450)
+        self.assertEqual(lbl, "严重污染 · PM10")
+
+        # 主窗口：合并徽章显示在顶部 _air_pill，CO2 与 PM 卡片内部隐藏重复徽章
+        with tempfile.TemporaryDirectory() as td:
+            store = EnvStore(Path(td) / "env.db")
+            try:
+                win = MainWindow(AppConfig(), store)
+                try:
+                    win.on_connection_changed(
+                        ConnectionSnapshot(state="connected", mode="wifi", endpoint="tcp://127.0.0.1:9527", fw_version="v2.9.7", conn_gen=1)
+                    )
+                    win.on_env_received(
+                        EnvTelemetry(
+                            ver=1,
+                            status=0x07,
+                            pm_valid=True,
+                            co2_valid=True,
+                            trh_valid=True,
+                            is_demo=False,
+                            pm25=22,
+                            pm10=38,
+                            co2_ppm=680,
+                            temp_c=23.0,
+                            humi_rh=48.0,
+                        ),
+                        1800000100,
+                    )
+                    self.assertIn("空气优", win._air_pill.text())
+                    self.assertTrue(win._card_co2._lbl_badge.isHidden())
+                    self.assertTrue(win._card_pm._lbl_badge.isHidden())
+                    self.assertLessEqual(win._conn_pill.maximumWidth(), 220)
+                    self.assertEqual(win._conn_pill.toolTip(), "")
+                    self.assertFalse(hasattr(win, "_btn_switch"))
+                    # CO2 与 PM 数字各自按国标分级着色，分隔符与默认文字保持 #94A3B8
+                    self.assertIn("#22C55E", win._card_co2._lbl_val.text())
+                    self.assertIn("#22C55E", win._card_pm._lbl_val.text())
+                    self.assertIn("#94A3B8", win._card_pm._lbl_val.text())
+
+                    # CO2 轻度污染(橙 #F97316) + PM2.5 轻度污染(橙 #F97316) + PM10 重度污染(紫 #A855F7) 独立着色
+                    win.on_env_received(
+                        EnvTelemetry(
+                            ver=1,
+                            status=0x07,
+                            pm_valid=True,
+                            co2_valid=True,
+                            trh_valid=True,
+                            is_demo=False,
+                            pm25=90,
+                            pm10=380,
+                            co2_ppm=1680,
+                            temp_c=23.0,
+                            humi_rh=48.0,
+                        ),
+                        1800000105,
+                    )
+                    self.assertIn("#F97316", win._card_co2._lbl_val.text())
+                    self.assertIn("#F97316", win._card_pm._lbl_val.text())
+                    self.assertIn("#A855F7", win._card_pm._lbl_val.text())
+                    self.assertIn("重度污染 · PM10", win._air_pill.text())
                 finally:
                     win.shutdown_jobs()
                     win.close()

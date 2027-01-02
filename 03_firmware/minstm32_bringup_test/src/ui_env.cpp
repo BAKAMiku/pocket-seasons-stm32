@@ -35,6 +35,14 @@ constexpr uint16_t COL_ORANGE   = 0xFB20;
 constexpr uint16_t COL_CORAL    = 0xFB2C;
 constexpr uint16_t COL_DANGER   = 0xF800;
 
+// 国标 HJ 633-2012 / GB/T 18883-2022 六级空气质量色阶（与桌面伴侣 RGB888 一致）
+constexpr uint16_t COL_GB_L1    = 0x262B; // 一级优：翠绿 #22C55E
+constexpr uint16_t COL_GB_L2    = 0xED81; // 二级良：明黄 #EAB308
+constexpr uint16_t COL_GB_L3    = 0xFB82; // 三级轻度污染：橙色 #F97316
+constexpr uint16_t COL_GB_L4    = 0xEA28; // 四级中度污染：红色 #EF4444
+constexpr uint16_t COL_GB_L5    = 0xAABE; // 五级重度污染：紫色 #A855F7
+constexpr uint16_t COL_GB_L6    = 0xC8E9; // 六级严重污染：褐红 #C81E4E
+
 enum TrendChannel : uint8_t {
     TREND_TRH  = 0, // 温湿度合并双折线
     TREND_CO2  = 1, // CO2 折线
@@ -49,12 +57,58 @@ static bool         s_forceRedraw = true;
 static bool         s_lastOnline  = false;
 static uint32_t     s_lastSig     = 0;
 
+static uint16_t gbGradeColor(uint8_t grade) {
+    switch (grade) {
+        case 0:  return COL_GB_L1;
+        case 1:  return COL_GB_L2;
+        case 2:  return COL_GB_L3;
+        case 3:  return COL_GB_L4;
+        case 4:  return COL_GB_L5;
+        default: return COL_GB_L6;
+    }
+}
+
+static uint8_t co2GbGrade(uint16_t ppm) {
+    // GB/T 18883-2022: <=1000 优, 1001..1500 良, 1501..2000 轻度污染, >2000 中度污染
+    if (ppm <= 1000) return 0;
+    if (ppm <= 1500) return 1;
+    if (ppm <= 2000) return 2;
+    return 3;
+}
+
+static uint8_t pm25GbGrade(uint16_t ug) {
+    // GB 3095-2012 / HJ 633-2012: 35 / 75 / 115 / 150 / 250 ug/m3
+    if (ug <= 35)  return 0;
+    if (ug <= 75)  return 1;
+    if (ug <= 115) return 2;
+    if (ug <= 150) return 3;
+    if (ug <= 250) return 4;
+    return 5;
+}
+
+static uint8_t pm10GbGrade(uint16_t ug) {
+    // GB 3095-2012 / HJ 633-2012: 50 / 150 / 250 / 350 / 420 ug/m3
+    if (ug <= 50)  return 0;
+    if (ug <= 150) return 1;
+    if (ug <= 250) return 2;
+    if (ug <= 350) return 3;
+    if (ug <= 420) return 4;
+    return 5;
+}
+
 static uint16_t co2Color(uint16_t ppm, bool valid) {
     if (!valid) return COL_MUTED;
-    if (ppm >= 2000) return COL_DANGER; // 红：>= 2000 ppm
-    if (ppm >= 1500) return COL_ORANGE; // 橙：1500..1999 ppm
-    if (ppm >= 1000) return COL_YELLOW; // 黄：1000..1499 ppm
-    return COL_MINT;                    // 绿：< 1000 ppm
+    return gbGradeColor(co2GbGrade(ppm));
+}
+
+static uint16_t pm25Color(uint16_t ug, env_core::EnvState st) {
+    if (st != env_core::ENV_OK) return COL_MUTED;
+    return gbGradeColor(pm25GbGrade(ug));
+}
+
+static uint16_t pm10Color(uint16_t ug, env_core::EnvState st) {
+    if (st != env_core::ENV_OK) return COL_MUTED;
+    return gbGradeColor(pm10GbGrade(ug));
 }
 
 static void drawThinSegment(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t col) {
@@ -87,21 +141,29 @@ static void formatSignedTenth(int16_t valX10, char* out, size_t cap) {
     snprintf(out, cap, "%s%ld.%1ld", neg ? "-" : "", (long)(absV / 10), (long)(absV % 10));
 }
 
-static uint32_t calcSnapshotSig(const env_core::EnvCore& core, uint32_t ageSec) {
+static uint32_t calcSnapshotSig(const env_core::EnvCore& core, uint32_t ageSec, uint8_t pmWarmSec) {
     const env_core::EnvSnapshot& s = core.snapshot();
     uint32_t h = 2166136261UL;
     auto mix = [&](uint32_t v) { h ^= v; h *= 16777619UL; };
     mix(s.co2Ppm);
     mix((uint16_t)s.tempX10);
     mix(s.humiX10);
+    mix(s.pm25Ug);
+    mix(s.pm10Ug);
     mix((uint8_t)s.co2.state);
     mix((uint8_t)s.trH.state);
+    mix((uint8_t)s.pm.state);
+    mix(pmWarmSec);
     mix(s.co2.errCount);
+    mix(s.pm.errCount);
     mix(s.diag.eeprom0x50Ack ? 1u : 0u);
     mix(s.diag.scd400x62Ack ? 1u : 0u);
     mix(s.diag.i2cNackCount);
     mix(s.diag.crcErrCount);
     mix(s.diag.recoverCount);
+    mix(s.diag.pmFrameCount);
+    mix(s.diag.pmCrcErrCount);
+    mix(s.diag.pmRxOverflowCount);
     mix(s.trend1hHead);
     mix(s.trend1hCount);
     mix(core.getTrend1hCount());
@@ -115,7 +177,7 @@ static uint32_t calcSnapshotSig(const env_core::EnvCore& core, uint32_t ageSec) 
     return h;
 }
 
-static void drawTrendCard(const env_core::EnvCore& core) {
+static void drawTrendCard(const env_core::EnvCore& core, uint8_t pmWarmSec) {
     lcdFillRect(9, 160, 302, 59, COL_CARD);
 
     // Plot area: x=16..303 (w=288), y=175..214 (h=40)
@@ -137,14 +199,111 @@ static void drawTrendCard(const env_core::EnvCore& core) {
         return s_trend8h ? core.getTrend8hAt(idx, slot) : core.getTrend1hAt(idx, slot);
     };
 
-    // --- 1. PM2.5 / PM10 预留统计图 ---
+    // --- 1. PM2.5 / PM10 合并双折线统计图 (橙=PM2.5, 蓝=PM10) ---
     if (s_trendCh == TREND_PM) {
-        lcdDrawText(16, 163, "PM2.5/PM10", COLOR_WHITE, COL_CARD, 1, 10);
-        lcdDrawText(82, 163, spanLbl, COLOR_CYAN, COL_CARD, 1, 2);
-        const char* pmRng = "2.5:--  10:--";
+        lcdDrawText(16, 163, "PM2.5", COL_AMBER, COL_CARD, 1, 5);
+        lcdDrawText(46, 163, "/", COL_MUTED, COL_CARD, 1, 1);
+        lcdDrawText(52, 163, "10", COL_SKY, COL_CARD, 1, 2);
+        lcdDrawText(68, 163, spanLbl, COLOR_CYAN, COL_CARD, 1, 2);
+
+        int32_t min25 = 0, max25 = 0;
+        int32_t min10 = 0, max10 = 0;
+        bool hasAny = false;
+
+        for (uint8_t i = 0; i < cnt; i++) {
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot)) continue;
+            if ((slot.validMask & env_core::TREND_VALID_PM) == 0) continue;
+
+            if (!hasAny) {
+                min25 = max25 = slot.pm25Ug;
+                min10 = max10 = slot.pm10Ug;
+                hasAny = true;
+            } else {
+                if (slot.pm25Ug < min25) min25 = slot.pm25Ug;
+                if (slot.pm25Ug > max25) max25 = slot.pm25Ug;
+                if (slot.pm10Ug < min10) min10 = slot.pm10Ug;
+                if (slot.pm10Ug > max10) max10 = slot.pm10Ug;
+            }
+        }
+
+        if (!hasAny) {
+            const char* pmRng = "2.5:--  10:--";
+            uint16_t pmLen = (uint16_t)strlen(pmRng);
+            lcdDrawText((uint16_t)(304 - pmLen * 6), 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
+            const env_core::EnvSnapshot& snap = core.snapshot();
+            char msg[28];
+            if (snap.pm.state == env_core::ENV_WARMUP) {
+                snprintf(msg, sizeof(msg), "PM WARMING UP (%us)", (unsigned)pmWarmSec);
+            } else if (snap.pm.state == env_core::ENV_SLEEPING) {
+                snprintf(msg, sizeof(msg), "PM SENSOR SLEEPING");
+            } else {
+                snprintf(msg, sizeof(msg), "WAITING FOR PM SAMPLES");
+            }
+            uint16_t mLen = (uint16_t)strlen(msg);
+            uint16_t mX = (mLen * 6 < GW) ? (uint16_t)(GX + (GW - mLen * 6) / 2) : GX;
+            lcdDrawText(mX, 191, msg, COL_MUTED, COL_TRACK, 1, mLen);
+            return;
+        }
+
+        char pmRng[32];
+        snprintf(pmRng, sizeof(pmRng), "2.5:%ld-%ld 10:%ld-%ld",
+                 (long)min25, (long)max25, (long)min10, (long)max10);
         uint16_t pmLen = (uint16_t)strlen(pmRng);
-        lcdDrawText((uint16_t)(304 - pmLen * 6), 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
-        lcdDrawText(86, 191, "PM SENSOR NOT CONNECTED", COL_MUTED, COL_TRACK, 1, 24);
+        uint16_t pmX = (pmLen * 6 < 220) ? (uint16_t)(304 - pmLen * 6) : 84;
+        lcdDrawText(pmX, 163, pmRng, COL_SOFT, COL_CARD, 1, pmLen);
+
+        int32_t minAll = (min25 < min10) ? min25 : min10;
+        int32_t maxAll = (max25 > max10) ? max25 : max10;
+        if (maxAll - minAll < 20) {
+            int32_t mid = (minAll + maxAll) / 2;
+            minAll = (mid > 10) ? (mid - 10) : 0;
+            maxAll = minAll + 20;
+        }
+        int32_t spanAll = (maxAll > minAll) ? (maxAll - minAll) : 1;
+
+        // 先画 PM10 折线 (天蓝)
+        bool prevValid = false;
+        int16_t prevX = 0, prevY = 0;
+        for (uint8_t i = 0; i < cnt; i++) {
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_PM) == 0)) {
+                prevValid = false;
+                continue;
+            }
+            if ((slot.validMask & env_core::TREND_GAP_BEFORE_PM) != 0) {
+                prevValid = false;
+            }
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
+            int32_t norm = (((int32_t)slot.pm10Ug - minAll) * (GH - 8)) / spanAll;
+            if (norm < 0) norm = 0;
+            if (norm > GH - 8) norm = GH - 8;
+            int16_t py = (int16_t)(GY + GH - 5 - norm);
+            if (prevValid) drawThinSegment(prevX, prevY, px, py, COL_SKY);
+            else lcdFillRect((uint16_t)px, (uint16_t)py, 1, 1, COL_SKY);
+            prevX = px; prevY = py; prevValid = true;
+        }
+
+        // 再画 PM2.5 折线 (琥珀橙)
+        prevValid = false;
+        for (uint8_t i = 0; i < cnt; i++) {
+            env_core::TrendSlot slot{};
+            if (!readPoint(i, slot) || ((slot.validMask & env_core::TREND_VALID_PM) == 0)) {
+                prevValid = false;
+                continue;
+            }
+            if ((slot.validMask & env_core::TREND_GAP_BEFORE_PM) != 0) {
+                prevValid = false;
+            }
+            int16_t px = (int16_t)(GX + 4 + ((int32_t)i * (GW - 10)) / (maxPts - 1));
+            int32_t norm = (((int32_t)slot.pm25Ug - minAll) * (GH - 8)) / spanAll;
+            if (norm < 0) norm = 0;
+            if (norm > GH - 8) norm = GH - 8;
+            int16_t py = (int16_t)(GY + GH - 5 - norm);
+            if (prevValid) drawThinSegment(prevX, prevY, px, py, COL_AMBER);
+            else lcdFillRect((uint16_t)px, (uint16_t)py, 1, 1, COL_AMBER);
+            prevX = px; prevY = py; prevValid = true;
+        }
         return;
     }
 
@@ -334,15 +493,21 @@ static void drawTrendCard(const env_core::EnvCore& core) {
     }
 }
 
-static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
+static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec, uint8_t pmWarmSec) {
     lcdFillRect(9, 160, 302, 59, COL_CARD);
-    lcdDrawText(16, 163, "P5 I2C & SENSOR DIAG", COLOR_CYAN, COL_CARD, 1, 22);
-    lcdDrawText(254, 163, "K1:BACK", COL_AMBER, COL_CARD, 1, 8);
+    lcdDrawText(16, 163, "ENV & BUS DIAG", COLOR_CYAN, COL_CARD, 1, 14);
+    lcdDrawText(190, 163, "K0:PM  K1:BACK", COL_AMBER, COL_CARD, 1, 14);
 
     char line[50];
+    char pmTag[8];
+    if (s.pm.state == env_core::ENV_WARMUP) {
+        snprintf(pmTag, sizeof(pmTag), "W%02us", (unsigned)pmWarmSec);
+    } else {
+        snprintf(pmTag, sizeof(pmTag), "%s", env_core::stateLabel(s.pm.state));
+    }
     const char* eepStr = !s.diag.probed ? "PEND" : (s.diag.eeprom0x50Ack ? "ACK" : "NACK");
     const char* scdStr = !s.diag.probed ? "PEND" : (s.diag.scd400x62Ack  ? "ACK" : "NACK");
-    snprintf(line, sizeof(line), "I2C 0x50(EEP):%-4s 0x62(SCD):%-4s", eepStr, scdStr);
+    snprintf(line, sizeof(line), "I2C 50:%-4s 62:%-4s PM:%-5s", eepStr, scdStr, pmTag);
     lcdDrawText(16, 175, line, s.diag.scd400x62Ack ? COL_MINT : COL_AMBER, COL_CARD, 1, 46);
 
     snprintf(line, sizeof(line), "ST  CO2:%-5s TRH:%-5s PER:%lus",
@@ -351,12 +516,13 @@ static void drawDiagCard(const env_core::EnvSnapshot& s, uint32_t ageSec) {
              (unsigned long)(s.periodMs / 1000UL));
     lcdDrawText(16, 186, line, COL_SOFT, COL_CARD, 1, 46);
 
-    snprintf(line, sizeof(line), "ERR NACK:%lu CRC:%lu Z0:%lu REC:%lu",
+    snprintf(line, sizeof(line), "ERR N:%lu C:%lu PMF:%lu E:%lu O:%lu",
              (unsigned long)s.diag.i2cNackCount,
              (unsigned long)s.diag.crcErrCount,
-             (unsigned long)s.diag.zeroCo2Count,
-             (unsigned long)s.diag.recoverCount);
-    lcdDrawText(16, 197, line, (s.co2.errCount > 0) ? COL_CORAL : COL_MUTED, COL_CARD, 1, 46);
+             (unsigned long)s.diag.pmFrameCount,
+             (unsigned long)s.diag.pmCrcErrCount,
+             (unsigned long)s.diag.pmRxOverflowCount);
+    lcdDrawText(16, 197, line, (s.co2.errCount > 0 || s.pm.errCount > 0) ? COL_CORAL : COL_MUTED, COL_CARD, 1, 46);
 
     if (s.co2.everValid) {
         snprintf(line, sizeof(line), "AGE:%lus 1H:%u/%u 8H:%u/%u",
@@ -406,6 +572,10 @@ void envUiSetDiagMode(bool enable) {
     }
 }
 
+bool envUiIsDiagMode() {
+    return s_diagMode;
+}
+
 bool envUiHandleTouch(uint16_t x, uint16_t y) {
     // 点击底部折线图区域：切换 1H / 8H 统计图
     if (y >= 158 && y <= 221 && x >= 4 && x <= 315) {
@@ -446,7 +616,7 @@ void envUiDrawStatic(bool pcOnline) {
 
     // Top bar (y=0..23)
     lcdFillRect(0, 0, LCD_W, 24, COL_HEADER);
-    lcdDrawHLine(0, 24, LCD_W, COL_MINT);
+    lcdDrawHLine(0, 24, LCD_W, COLOR_CYAN);
     lcdDrawText(8, 8, "AIR QUALITY", COLOR_WHITE, COL_HEADER, 1, 14);
     lcdDrawText(152, 8, pcOnline ? "--:--:--" : "LOCAL   ", COL_MUTED, COL_HEADER, 1, 8);
     statusIconsDraw(true);
@@ -511,7 +681,8 @@ void envUiUpdate(const env_core::EnvCore& core,
     }
 
     uint32_t ageSec = s.co2.everValid ? ((uint32_t)(nowMs - s.co2.lastValidMs) / 1000UL) : 0UL;
-    uint32_t sig = calcSnapshotSig(core, s_diagMode ? ageSec : 0UL);
+    uint8_t pmWarmSec = core.pmWarmupRemainSec(nowMs);
+    uint32_t sig = calcSnapshotSig(core, s_diagMode ? ageSec : 0UL, pmWarmSec);
 
     if (!s_forceRedraw && sig == s_lastSig) {
         return;
@@ -559,18 +730,64 @@ void envUiUpdate(const env_core::EnvCore& core,
     uint16_t ppmX = (uint16_t)(22 + cLen * 18 + ((cLen >= 5) ? 3 : 5));
     lcdDrawText(ppmX, 126, "ppm", co2Ok ? COL_SOFT : COL_MUTED, COL_CARD, 2, 3);
 
+    // 2R. PM2.5 / PM10 card (mid-right, x=162..311, y=94..154, w=150, h=61)
+    bool pmOk = (s.pm.state == env_core::ENV_OK);
+    uint16_t p25Col = pm25Color(s.pm25Ug, s.pm.state);
+    uint16_t p10Col = pm10Color(s.pm10Ug, s.pm.state);
+    uint16_t pBarCol = COL_MUTED;
+    if (pmOk) {
+        uint8_t g25 = pm25GbGrade(s.pm25Ug);
+        uint8_t g10 = pm10GbGrade(s.pm10Ug);
+        pBarCol = gbGradeColor((g25 >= g10) ? g25 : g10);
+    }
+
+    lcdFillRect(168, 98, 141, 53, COL_CARD);
+    lcdDrawText(172, 100, "PM2.5/10", COL_MUTED, COL_CARD, 1, 8);
+
+    char pmBadge[10];
+    if (pmOk) {
+        pmBadge[0] = '\0';
+    } else if (s.pm.state == env_core::ENV_WARMUP) {
+        snprintf(pmBadge, sizeof(pmBadge), "WARM %2us", (unsigned)pmWarmSec);
+    } else if (s.pm.state == env_core::ENV_SLEEPING) {
+        snprintf(pmBadge, sizeof(pmBadge), "SLEEP");
+    } else {
+        snprintf(pmBadge, sizeof(pmBadge), "%s", env_core::stateLabel(s.pm.state));
+    }
+    uint16_t bLen = (uint16_t)strlen(pmBadge);
+    if (bLen > 0) {
+        lcdDrawText((uint16_t)(308 - bLen * 6), 100, pmBadge, COL_MUTED, COL_CARD, 1, bLen);
+    }
+
+    char pm25Buf[8];
+    char pm10Buf[8];
+    if (pmOk) {
+        snprintf(pm25Buf, sizeof(pm25Buf), "%u", (unsigned)s.pm25Ug);
+        snprintf(pm10Buf, sizeof(pm10Buf), "%u", (unsigned)s.pm10Ug);
+    } else {
+        snprintf(pm25Buf, sizeof(pm25Buf), "---");
+        snprintf(pm10Buf, sizeof(pm10Buf), "---");
+    }
+    lcdDrawText(172, 117, "2.5", COL_MUTED, COL_CARD, 1, 3);
+    lcdDrawText(196, 113, pm25Buf, p25Col, COL_CARD, 2, (uint16_t)strlen(pm25Buf));
+    lcdDrawText(252, 117, "ug/m3", COL_MUTED, COL_CARD, 1, 5);
+
+    lcdDrawText(172, 136, " 10", COL_MUTED, COL_CARD, 1, 3);
+    lcdDrawText(196, 132, pm10Buf, p10Col, COL_CARD, 2, (uint16_t)strlen(pm10Buf));
+    lcdDrawText(252, 136, "ug/m3", COL_MUTED, COL_CARD, 1, 5);
+
     // Highlight active card with bold gray border
     drawCardBorder(8, 29, 304, 61, !s_diagMode && s_trendCh == TREND_TRH);
     drawCardBorder(8, 94, 150, 61, !s_diagMode && s_trendCh == TREND_CO2);
     lcdFillRect(8, 95, 4, 59, cCol);
     drawCardBorder(162, 94, 150, 61, !s_diagMode && s_trendCh == TREND_PM);
-    lcdFillRect(162, 95, 3, 59, COL_MUTED);
+    lcdFillRect(162, 95, 4, 59, pBarCol);
 
     // 3. Bottom Trend / Diagnostics card
     if (s_diagMode) {
-        drawDiagCard(s, ageSec);
+        drawDiagCard(s, ageSec, pmWarmSec);
     } else {
-        drawTrendCard(core);
+        drawTrendCard(core, pmWarmSec);
     }
 
     s_forceRedraw = false;

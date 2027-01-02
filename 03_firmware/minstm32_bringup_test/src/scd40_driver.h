@@ -27,6 +27,7 @@ public:
 
     const env_core::EnvSnapshot& snapshot() const { return core_.snapshot(); }
     const env_core::EnvCore& core() const { return core_; }
+    env_core::EnvCore& core() { return core_; }
 
 private:
     enum DriverState : uint8_t {

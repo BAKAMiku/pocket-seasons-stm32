@@ -78,6 +78,8 @@ class EnvSeries:
     temp_c: List[float]
     humi_rh: List[float]
     co2_ppm: List[float]
+    pm25_ug: List[float] = field(default_factory=list)
+    pm10_ug: List[float] = field(default_factory=list)
     raw_count: int = 0
     bucket_sec: int = 0
     bucket_widths: List[int] = field(default_factory=list)
@@ -85,6 +87,7 @@ class EnvSeries:
     valid_minutes_temp: List[int] = field(default_factory=list)
     valid_minutes_humi: List[int] = field(default_factory=list)
     valid_minutes_co2: List[int] = field(default_factory=list)
+    valid_minutes_pm: List[int] = field(default_factory=list)
     expected_minutes: int = 0
 
 
@@ -493,33 +496,45 @@ class EnvStore:
 
         if bucket_sec > 0:
             # 第一步：先按 60s 等长分钟桶逐通道求均值，消除原始 5s 点与 60s 冷桶采样密度差异导致的加权失衡
-            minute_buckets: Dict[int, Tuple[List[float], List[float], List[float]]] = {}
+            minute_buckets: Dict[
+                int, Tuple[List[float], List[float], List[float], List[float], List[float]]
+            ] = {}
             for pt in merged:
                 m_key = (pt.ts // 60) * 60
                 if m_key not in minute_buckets:
-                    minute_buckets[m_key] = ([], [], [])
-                tl, hl, cl = minute_buckets[m_key]
+                    minute_buckets[m_key] = ([], [], [], [], [])
+                tl, hl, cl, p25l, p10l = minute_buckets[m_key]
                 if pt.temp_c is not None:
                     tl.append(pt.temp_c)
                 if pt.humi_rh is not None:
                     hl.append(pt.humi_rh)
                 if pt.co2_ppm is not None:
                     cl.append(pt.co2_ppm)
+                if pt.pm25 is not None:
+                    p25l.append(float(pt.pm25))
+                if pt.pm10 is not None:
+                    p10l.append(float(pt.pm10))
 
             # 第二步：将有效分钟均值等权汇总到目标 bucket_sec（空分钟不计分母，记录逐通道有效分钟数）
-            agg_buckets: Dict[int, Tuple[List[float], List[float], List[float]]] = {}
+            agg_buckets: Dict[
+                int, Tuple[List[float], List[float], List[float], List[float], List[float]]
+            ] = {}
             for m_key in sorted(minute_buckets.keys()):
-                tl, hl, cl = minute_buckets[m_key]
+                tl, hl, cl, p25l, p10l = minute_buckets[m_key]
                 b_key = (m_key // bucket_sec) * bucket_sec
                 if b_key not in agg_buckets:
-                    agg_buckets[b_key] = ([], [], [])
-                atl, ahl, acl = agg_buckets[b_key]
+                    agg_buckets[b_key] = ([], [], [], [], [])
+                atl, ahl, acl, ap25l, ap10l = agg_buckets[b_key]
                 if tl:
                     atl.append(sum(tl) / len(tl))
                 if hl:
                     ahl.append(sum(hl) / len(hl))
                 if cl:
                     acl.append(sum(cl) / len(cl))
+                if p25l:
+                    ap25l.append(sum(p25l) / len(p25l))
+                if p10l:
+                    ap10l.append(sum(p10l) / len(p10l))
 
             keys = sorted(agg_buckets.keys())
             gap_sec = gap_threshold_sec if gap_threshold_sec is not None else bucket_sec
@@ -528,11 +543,14 @@ class EnvStore:
             temps: List[float] = []
             humis: List[float] = []
             co2s: List[float] = []
+            pm25s: List[float] = []
+            pm10s: List[float] = []
             widths: List[int] = []
             gaps: List[bool] = []
             vm_t: List[int] = []
             vm_h: List[int] = []
             vm_c: List[int] = []
+            vm_pm: List[int] = []
             prev_ts: Optional[int] = None
             for k in keys:
                 if prev_ts is not None and (k - prev_ts) > gap_sec:
@@ -540,21 +558,27 @@ class EnvStore:
                     temps.append(NAN)
                     humis.append(NAN)
                     co2s.append(NAN)
+                    pm25s.append(NAN)
+                    pm10s.append(NAN)
                     widths.append(-1)
                     gaps.append(True)
                     vm_t.append(0)
                     vm_h.append(0)
                     vm_c.append(0)
-                atl, ahl, acl = agg_buckets[k]
+                    vm_pm.append(0)
+                atl, ahl, acl, ap25l, ap10l = agg_buckets[k]
                 timestamps.append(float(k))
                 temps.append(sum(atl) / len(atl) if atl else NAN)
                 humis.append(sum(ahl) / len(ahl) if ahl else NAN)
                 co2s.append(sum(acl) / len(acl) if acl else NAN)
+                pm25s.append(sum(ap25l) / len(ap25l) if ap25l else NAN)
+                pm10s.append(sum(ap10l) / len(ap10l) if ap10l else NAN)
                 widths.append(int(bucket_sec))
                 gaps.append(False)
                 vm_t.append(len(atl))
                 vm_h.append(len(ahl))
                 vm_c.append(len(acl))
+                vm_pm.append(max(len(ap25l), len(ap10l)))
                 prev_ts = k
 
             return EnvSeries(
@@ -562,6 +586,8 @@ class EnvStore:
                 temp_c=temps,
                 humi_rh=humis,
                 co2_ppm=co2s,
+                pm25_ug=pm25s,
+                pm10_ug=pm10s,
                 raw_count=len(keys),
                 bucket_sec=bucket_sec,
                 bucket_widths=widths,
@@ -569,6 +595,7 @@ class EnvStore:
                 valid_minutes_temp=vm_t,
                 valid_minutes_humi=vm_h,
                 valid_minutes_co2=vm_c,
+                valid_minutes_pm=vm_pm,
                 expected_minutes=expected_min,
             )
 
@@ -577,6 +604,8 @@ class EnvStore:
         temps = []
         humis = []
         co2s = []
+        pm25s = []
+        pm10s = []
         widths = []
         gaps = []
         prev_pt: Optional[_MergedPoint] = None
@@ -597,6 +626,8 @@ class EnvStore:
                     temps.append(NAN)
                     humis.append(NAN)
                     co2s.append(NAN)
+                    pm25s.append(NAN)
+                    pm10s.append(NAN)
                     widths.append(-1)
                     gaps.append(True)
 
@@ -604,6 +635,8 @@ class EnvStore:
             temps.append(pt.temp_c if pt.temp_c is not None else NAN)
             humis.append(pt.humi_rh if pt.humi_rh is not None else NAN)
             co2s.append(pt.co2_ppm if pt.co2_ppm is not None else NAN)
+            pm25s.append(float(pt.pm25) if pt.pm25 is not None else NAN)
+            pm10s.append(float(pt.pm10) if pt.pm10 is not None else NAN)
             widths.append(int(pt.bucket_width) if pt.is_bucket else 0)
             gaps.append(False)
             prev_pt = pt
@@ -613,6 +646,8 @@ class EnvStore:
             temp_c=temps,
             humi_rh=humis,
             co2_ppm=co2s,
+            pm25_ug=pm25s,
+            pm10_ug=pm10s,
             raw_count=len(merged),
             bucket_sec=0,
             bucket_widths=widths,

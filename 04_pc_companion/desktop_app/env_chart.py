@@ -31,6 +31,8 @@ from env_store import EnvSeries, is_finite
 COLOR_TEMP = "#F97316"  # 暖橙：温度
 COLOR_HUMI = "#38BDF8"  # 青蓝：湿度
 COLOR_CO2 = "#22C55E"   # 翠绿：CO2
+COLOR_PM25 = "#FACC15"  # 明黄：PM2.5
+COLOR_PM10 = "#C084FC"  # 柔紫：PM10
 COLOR_BG = "#0F172A"
 COLOR_PANEL = "#1E293B"
 COLOR_BORDER = "#334155"
@@ -144,6 +146,8 @@ class EnvTrendChart(QWidget):
         self._chk_temp = self._make_legend_check("温度 (°C)", COLOR_TEMP)
         self._chk_humi = self._make_legend_check("湿度 (%RH)", COLOR_HUMI)
         self._chk_co2 = self._make_legend_check("CO₂ (ppm)", COLOR_CO2)
+        self._chk_pm25 = self._make_legend_check("PM2.5 (µg/m³)", COLOR_PM25)
+        self._chk_pm10 = self._make_legend_check("PM10 (µg/m³)", COLOR_PM10)
 
         self._btn_norm = QPushButton("归一化 0-100%")
         self._btn_norm.setCheckable(True)
@@ -164,7 +168,7 @@ class EnvTrendChart(QWidget):
         self._ctrl_container.addLayout(self._ctrl_row1)
         self._ctrl_container.addLayout(self._ctrl_row2)
         self._toolbar_wrapped: Optional[bool] = None
-        self._relayout_toolbar(wide=True)
+        self._relayout_toolbar(wide=False)
         root.addLayout(self._ctrl_container)
 
         # 图表容器
@@ -237,12 +241,28 @@ class EnvTrendChart(QWidget):
         self._axis_co2.linkToView(self._vb_co2)
         self._vb_co2.setXLink(self._plot)
 
+        # 右轴 3（最外右侧）：PM2.5 / PM10 共用纵轴 (µg/m³)
+        self._axis_pm = pg.AxisItem("right")
+        self._axis_pm.setPen(pg.mkPen(COLOR_PM25, width=1.2))
+        self._axis_pm.setTextPen(pg.mkPen(COLOR_PM25))
+        self._axis_pm.setLabel("PM", units="µg/m³", color=COLOR_PM25)
+        self._plot.layout.addItem(self._axis_pm, 2, 4)
+
+        self._vb_pm = pg.ViewBox()
+        self._vb_pm.setMouseEnabled(x=False, y=False)
+        self._vb_pm.setMenuEnabled(False)
+        self._vb_pm.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._vb_pm.setAcceptHoverEvents(False)
+        self._plot.scene().addItem(self._vb_pm)
+        self._axis_pm.linkToView(self._vb_pm)
+        self._vb_pm.setXLink(self._plot)
+
         # 精简非交互坐标轴的悬停事件，减少高频鼠标移动时的场景命中遍历
-        for ax in (axis_bottom, self._axis_temp, self._axis_humi, self._axis_co2):
+        for ax in (axis_bottom, self._axis_temp, self._axis_humi, self._axis_co2, self._axis_pm):
             ax.setAcceptHoverEvents(False)
             ax.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
-        # 三条折线（connect="finite" 保证 NaN 自动断线不补零；开启裁剪、峰值降采样与设备坐标缓存防悬停全量重绘）
+        # 五条折线（connect="finite" 保证 NaN 自动断线不补零；开启裁剪、峰值降采样与设备坐标缓存防悬停全量重绘）
         self._curve_temp = pg.PlotDataItem(
             pen=pg.mkPen(COLOR_TEMP, width=1.6, cosmetic=True),
             connect="finite",
@@ -258,9 +278,21 @@ class EnvTrendChart(QWidget):
             connect="finite",
             skipFiniteCheck=False,
         )
+        self._curve_pm25 = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_PM25, width=1.6, cosmetic=True),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._curve_pm10 = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_PM10, width=1.5, cosmetic=True),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
         self._plot.addItem(self._curve_temp)
         self._vb_humi.addItem(self._curve_humi)
         self._vb_co2.addItem(self._curve_co2)
+        self._vb_pm.addItem(self._curve_pm25)
+        self._vb_pm.addItem(self._curve_pm10)
 
         # 归一化模式下复用的额外曲线（放在主 ViewBox 上）
         self._curve_humi_norm = pg.PlotDataItem(
@@ -273,15 +305,31 @@ class EnvTrendChart(QWidget):
             connect="finite",
             skipFiniteCheck=False,
         )
+        self._curve_pm25_norm = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_PM25, width=1.6, cosmetic=True),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
+        self._curve_pm10_norm = pg.PlotDataItem(
+            pen=pg.mkPen(COLOR_PM10, width=1.5, cosmetic=True),
+            connect="finite",
+            skipFiniteCheck=False,
+        )
         self._plot.addItem(self._curve_humi_norm)
         self._plot.addItem(self._curve_co2_norm)
+        self._plot.addItem(self._curve_pm25_norm)
+        self._plot.addItem(self._curve_pm10_norm)
 
         for curve_item in (
             self._curve_temp,
             self._curve_humi,
             self._curve_co2,
+            self._curve_pm25,
+            self._curve_pm10,
             self._curve_humi_norm,
             self._curve_co2_norm,
+            self._curve_pm25_norm,
+            self._curve_pm10_norm,
         ):
             curve_item.setClipToView(True)
             curve_item.setDownsampling(auto=True, method="peak")
@@ -384,7 +432,15 @@ class EnvTrendChart(QWidget):
             return
         self._toolbar_wrapped = want_wrapped
         # 从两行中移除动态控件与伸缩项
-        for w in (self._chk_temp, self._chk_humi, self._chk_co2, self._btn_norm, self._btn_export):
+        for w in (
+            self._chk_temp,
+            self._chk_humi,
+            self._chk_co2,
+            self._chk_pm25,
+            self._chk_pm10,
+            self._btn_norm,
+            self._btn_export,
+        ):
             self._ctrl_row1.removeWidget(w)
             self._ctrl_row2.removeWidget(w)
         # 清理行尾伸缩项
@@ -394,10 +450,12 @@ class EnvTrendChart(QWidget):
                 if item is not None and item.spacerItem() is not None:
                     lay.takeAt(i)
         if wide:
-            self._ctrl_row1.addSpacing(10)
+            self._ctrl_row1.addSpacing(8)
             self._ctrl_row1.addWidget(self._chk_temp)
             self._ctrl_row1.addWidget(self._chk_humi)
             self._ctrl_row1.addWidget(self._chk_co2)
+            self._ctrl_row1.addWidget(self._chk_pm25)
+            self._ctrl_row1.addWidget(self._chk_pm10)
             self._ctrl_row1.addStretch(1)
             self._ctrl_row1.addWidget(self._btn_norm)
             self._ctrl_row1.addWidget(self._btn_export)
@@ -408,11 +466,13 @@ class EnvTrendChart(QWidget):
             self._ctrl_row2.addWidget(self._chk_temp)
             self._ctrl_row2.addWidget(self._chk_humi)
             self._ctrl_row2.addWidget(self._chk_co2)
+            self._ctrl_row2.addWidget(self._chk_pm25)
+            self._ctrl_row2.addWidget(self._chk_pm10)
             self._ctrl_row2.addStretch(1)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._relayout_toolbar(wide=(self.width() >= 860))
+        self._relayout_toolbar(wide=(self.width() >= 1120))
 
     def set_export_busy(self, busy: bool) -> None:
         self._btn_export.setText("取消导出" if busy else "导出 CSV")
@@ -442,12 +502,18 @@ class EnvTrendChart(QWidget):
             self._axis_temp.setLabel("归一化刻度", units="%", color=COLOR_TEXT)
             self._axis_humi.setVisible(False)
             self._axis_co2.setVisible(False)
+            self._axis_pm.setVisible(False)
             self._vb_humi.setVisible(False)
             self._vb_co2.setVisible(False)
+            self._vb_pm.setVisible(False)
             self._curve_humi.setVisible(False)
             self._curve_co2.setVisible(False)
+            self._curve_pm25.setVisible(False)
+            self._curve_pm10.setVisible(False)
             self._curve_humi_norm.setVisible(self._chk_humi.isChecked())
             self._curve_co2_norm.setVisible(self._chk_co2.isChecked())
+            self._curve_pm25_norm.setVisible(self._chk_pm25.isChecked())
+            self._curve_pm10_norm.setVisible(self._chk_pm10.isChecked())
             self._plot.setYRange(-4, 104, padding=0)
         else:
             self._axis_temp.setPen(pg.mkPen(COLOR_TEMP, width=1.2))
@@ -455,12 +521,19 @@ class EnvTrendChart(QWidget):
             self._axis_temp.setLabel("温度", units="°C", color=COLOR_TEMP)
             self._axis_humi.setVisible(True)
             self._axis_co2.setVisible(True)
+            show_pm_axis = self._chk_pm25.isChecked() or self._chk_pm10.isChecked()
+            self._axis_pm.setVisible(show_pm_axis)
             self._vb_humi.setVisible(True)
             self._vb_co2.setVisible(True)
+            self._vb_pm.setVisible(show_pm_axis)
             self._curve_humi_norm.setVisible(False)
             self._curve_co2_norm.setVisible(False)
+            self._curve_pm25_norm.setVisible(False)
+            self._curve_pm10_norm.setVisible(False)
             self._curve_humi.setVisible(self._chk_humi.isChecked())
             self._curve_co2.setVisible(self._chk_co2.isChecked())
+            self._curve_pm25.setVisible(self._chk_pm25.isChecked())
+            self._curve_pm10.setVisible(self._chk_pm10.isChecked())
         self._update_curve_visibility()
         self._sync_views()
 
@@ -468,20 +541,31 @@ class EnvTrendChart(QWidget):
         show_t = self._chk_temp.isChecked()
         show_h = self._chk_humi.isChecked()
         show_c = self._chk_co2.isChecked()
+        show_p25 = self._chk_pm25.isChecked()
+        show_p10 = self._chk_pm10.isChecked()
         self._curve_temp.setVisible(show_t)
         if self._normalized:
             self._curve_humi_norm.setVisible(show_h)
             self._curve_co2_norm.setVisible(show_c)
+            self._curve_pm25_norm.setVisible(show_p25)
+            self._curve_pm10_norm.setVisible(show_p10)
         else:
             self._curve_humi.setVisible(show_h)
             self._curve_co2.setVisible(show_c)
+            self._curve_pm25.setVisible(show_p25)
+            self._curve_pm10.setVisible(show_p10)
+            show_pm_axis = show_p25 or show_p10
+            self._axis_pm.setVisible(show_pm_axis)
+            self._vb_pm.setVisible(show_pm_axis)
 
     def _sync_views(self) -> None:
         rect = self._plot.vb.sceneBoundingRect()
         self._vb_humi.setGeometry(rect)
         self._vb_co2.setGeometry(rect)
+        self._vb_pm.setGeometry(rect)
         self._vb_humi.linkedViewChanged(self._plot.vb, self._vb_humi.XAxis)
         self._vb_co2.linkedViewChanged(self._plot.vb, self._vb_co2.XAxis)
+        self._vb_pm.linkedViewChanged(self._plot.vb, self._vb_pm.XAxis)
 
     def set_series(self, series: EnvSeries, window_end_ts: Optional[float] = None) -> None:
         self._series = series
@@ -497,8 +581,12 @@ class EnvTrendChart(QWidget):
                 self._curve_temp,
                 self._curve_humi,
                 self._curve_co2,
+                self._curve_pm25,
+                self._curve_pm10,
                 self._curve_humi_norm,
                 self._curve_co2_norm,
+                self._curve_pm25_norm,
+                self._curve_pm10_norm,
             ):
                 c.setData(empty, empty)
             self.clear_hover()
@@ -506,21 +594,33 @@ class EnvTrendChart(QWidget):
             return
 
         x = np.array(s.timestamps, dtype=float)
+        n_pts = len(s.timestamps)
+        pm25_vals = s.pm25_ug if len(s.pm25_ug) == n_pts else [float("nan")] * n_pts
+        pm10_vals = s.pm10_ug if len(s.pm10_ug) == n_pts else [float("nan")] * n_pts
+
         if self._normalized:
             t_y, t_lo, t_hi = _normalize_values(s.temp_c)
             h_y, h_lo, h_hi = _normalize_values(s.humi_rh)
             c_y, c_lo, c_hi = _normalize_values(s.co2_ppm)
+            p25_y, _, _ = _normalize_values(pm25_vals)
+            p10_y, _, _ = _normalize_values(pm10_vals)
             self._curve_temp.setData(x, t_y)
             self._curve_humi_norm.setData(x, h_y)
             self._curve_co2_norm.setData(x, c_y)
+            self._curve_pm25_norm.setData(x, p25_y)
+            self._curve_pm10_norm.setData(x, p10_y)
             self._plot.setYRange(-4, 104, padding=0)
         else:
             t_arr = np.array(s.temp_c, dtype=float)
             h_arr = np.array(s.humi_rh, dtype=float)
             c_arr = np.array(s.co2_ppm, dtype=float)
+            p25_arr = np.array(pm25_vals, dtype=float)
+            p10_arr = np.array(pm10_vals, dtype=float)
             self._curve_temp.setData(x, t_arr)
             self._curve_humi.setData(x, h_arr)
             self._curve_co2.setData(x, c_arr)
+            self._curve_pm25.setData(x, p25_arr)
+            self._curve_pm10.setData(x, p10_arr)
 
             t_lo, t_hi = _calc_range(s.temp_c, 15.0, 32.0, min_span=4.0)
             h_lo, h_hi = _calc_range(s.humi_rh, 20.0, 80.0, min_span=10.0)
@@ -528,10 +628,13 @@ class EnvTrendChart(QWidget):
             h_hi = min(100.0, h_hi)
             c_lo, c_hi = _calc_range(s.co2_ppm, 400.0, 1200.0, min_span=200.0)
             c_lo = max(350.0, c_lo)
+            pm_lo, pm_hi = _calc_range(pm25_vals + pm10_vals, 0.0, 100.0, min_span=20.0)
+            pm_lo = max(0.0, pm_lo)
 
             self._plot.setYRange(t_lo, t_hi, padding=0)
             self._vb_humi.setYRange(h_lo, h_hi, padding=0)
             self._vb_co2.setYRange(c_lo, c_hi, padding=0)
+            self._vb_pm.setYRange(pm_lo, pm_hi, padding=0)
 
         end_ts = getattr(self, "_window_end_ts", None)
         if end_ts is None:
@@ -562,6 +665,8 @@ class EnvTrendChart(QWidget):
             _fmt_stat(s.temp_c, "温度", "°C", "{:.1f}"),
             _fmt_stat(s.humi_rh, "湿度", "%", "{:.1f}"),
             _fmt_stat(s.co2_ppm, "CO₂", "ppm", "{:.0f}"),
+            _fmt_stat(s.pm25_ug, "PM2.5", "µg/m³", "{:.0f}"),
+            _fmt_stat(s.pm10_ug, "PM10", "µg/m³", "{:.0f}"),
         ):
             if stat:
                 parts.append(stat)
@@ -571,10 +676,14 @@ class EnvTrendChart(QWidget):
         s = self._series
         if idx < len(s.is_gap_marker):
             return bool(s.is_gap_marker[idx])
+        p25_ok = idx < len(s.pm25_ug) and is_finite(s.pm25_ug[idx])
+        p10_ok = idx < len(s.pm10_ug) and is_finite(s.pm10_ug[idx])
         return (
             not is_finite(s.temp_c[idx])
             and not is_finite(s.humi_rh[idx])
             and not is_finite(s.co2_ppm[idx])
+            and not p25_ok
+            and not p10_ok
         )
 
     def _point_width(self, idx: int) -> int:
@@ -673,18 +782,26 @@ class EnvTrendChart(QWidget):
         t_v = self._series.temp_c[nearest]
         h_v = self._series.humi_rh[nearest]
         c_v = self._series.co2_ppm[nearest]
+        p25_v = self._series.pm25_ug[nearest] if nearest < len(self._series.pm25_ug) else float("nan")
+        p10_v = self._series.pm10_ug[nearest] if nearest < len(self._series.pm10_ug) else float("nan")
 
         t_txt = f"{t_v:.1f} °C" if is_finite(t_v) else "--"
         h_txt = f"{h_v:.1f} %RH" if is_finite(h_v) else "--"
         c_txt = f"{int(round(c_v))} ppm" if is_finite(c_v) else "--"
+        p25_txt = f"{int(round(p25_v))} µg/m³" if is_finite(p25_v) else "--"
+        p10_txt = f"{int(round(p10_v))} µg/m³" if is_finite(p10_v) else "--"
 
         cov_part = ""
         exp_min = self._series.expected_minutes
-        if exp_min > 1 and nearest < len(self._series.valid_minutes_co2):
+        if exp_min > 1 and (
+            nearest < len(self._series.valid_minutes_co2)
+            or nearest < len(self._series.valid_minutes_pm)
+        ):
             max_vm = max(
                 self._series.valid_minutes_temp[nearest] if nearest < len(self._series.valid_minutes_temp) else 0,
                 self._series.valid_minutes_humi[nearest] if nearest < len(self._series.valid_minutes_humi) else 0,
-                self._series.valid_minutes_co2[nearest],
+                self._series.valid_minutes_co2[nearest] if nearest < len(self._series.valid_minutes_co2) else 0,
+                self._series.valid_minutes_pm[nearest] if nearest < len(self._series.valid_minutes_pm) else 0,
             )
             if 0 < max_vm < exp_min:
                 cov_part = f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_MUTED};'>有效 {max_vm}/{exp_min} 分钟</span>"
@@ -695,6 +812,8 @@ class EnvTrendChart(QWidget):
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_TEMP};'>温度：{t_txt}</span>"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_HUMI};'>湿度：{h_txt}</span>"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_CO2};'>CO₂：{c_txt}</span>"
+            f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_PM25};'>PM2.5：{p25_txt}</span>"
+            f"&nbsp;&nbsp;&nbsp;<span style='color:{COLOR_PM10};'>PM10：{p10_txt}</span>"
             f"{cov_part}"
         )
         self._hover_label.setText(text)
