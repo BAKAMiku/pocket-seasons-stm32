@@ -47,7 +47,6 @@
     .chart-tooltip .tt-name { display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
     .chart-tooltip .tt-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
     .chart-tooltip .tt-val { font-weight: 650; color: var(--text); }
-    .hover-readout { color: var(--muted); font-variant-numeric: tabular-nums; }
     .summary-bar { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 4px; }
     .err { color: #f87171; }
   </style>
@@ -75,6 +74,11 @@
         <div class="sub" id="sCo2">等待上报</div>
       </div>
       <div class="card">
+        <div class="label">PM2.5 / PM10</div>
+        <div class="val" id="vPm">--<span class="unit">µg/m³</span></div>
+        <div class="sub" id="sPm">等待上报</div>
+      </div>
+      <div class="card">
         <div class="label">温度</div>
         <div class="val" id="vTemp">--<span class="unit">°C</span></div>
         <div class="sub" id="sTemp">等待上报</div>
@@ -83,11 +87,6 @@
         <div class="label">相对湿度</div>
         <div class="val" id="vHumi">--<span class="unit">%RH</span></div>
         <div class="sub" id="sHumi">等待上报</div>
-      </div>
-      <div class="card">
-        <div class="label">PM2.5 / PM10</div>
-        <div class="val" id="vPm">--<span class="unit">µg/m³</span></div>
-        <div class="sub" id="sPm">等待上报</div>
       </div>
     </section>
 
@@ -103,24 +102,24 @@
     </div>
 
     <div class="chart-card">
-      <div class="chart-head"><strong>CO₂ (ppm)</strong><span id="hoverCo2" class="hover-readout">悬停查看数值</span></div>
+      <div class="chart-head"><strong>CO₂ (ppm)</strong></div>
       <div class="chart-wrap">
         <canvas id="cCo2"></canvas>
         <div id="tipCo2" class="chart-tooltip"></div>
       </div>
     </div>
     <div class="chart-card">
-      <div class="chart-head"><strong>温度 (°C) & 湿度 (%RH)</strong><span id="hoverTrh" class="hover-readout">悬停查看数值</span></div>
-      <div class="chart-wrap">
-        <canvas id="cTrh"></canvas>
-        <div id="tipTrh" class="chart-tooltip"></div>
-      </div>
-    </div>
-    <div class="chart-card">
-      <div class="chart-head"><strong>PM2.5 & PM10 (µg/m³)</strong><span id="hoverPm" class="hover-readout">悬停查看数值</span></div>
+      <div class="chart-head"><strong>PM2.5 & PM10 (µg/m³)</strong></div>
       <div class="chart-wrap">
         <canvas id="cPm"></canvas>
         <div id="tipPm" class="chart-tooltip"></div>
+      </div>
+    </div>
+    <div class="chart-card">
+      <div class="chart-head"><strong>温度 (°C) & 湿度 (%RH)</strong></div>
+      <div class="chart-wrap">
+        <canvas id="cTrh"></canvas>
+        <div id="tipTrh" class="chart-tooltip"></div>
       </div>
     </div>
   </div>
@@ -219,26 +218,23 @@
     const CHARTS = [
       {
         canvasId: "cCo2",
-        hoverId: "hoverCo2",
         tipId: "tipCo2",
         lines: [{ key: "co2", label: "CO₂", unit: "ppm", color: "#22C55E", fixed: false }],
       },
       {
-        canvasId: "cTrh",
-        hoverId: "hoverTrh",
-        tipId: "tipTrh",
-        lines: [
-          { key: "temp_c", label: "温度", unit: "°C", color: "#F97316", fixed: true },
-          { key: "humi_rh", label: "湿度", unit: "%RH", color: "#38BDF8", fixed: true },
-        ],
-      },
-      {
         canvasId: "cPm",
-        hoverId: "hoverPm",
         tipId: "tipPm",
         lines: [
           { key: "pm25", label: "PM2.5", unit: "µg/m³", color: "#FACC15", fixed: false },
           { key: "pm10", label: "PM10", unit: "µg/m³", color: "#C084FC", fixed: false },
+        ],
+      },
+      {
+        canvasId: "cTrh",
+        tipId: "tipTrh",
+        lines: [
+          { key: "temp_c", label: "温度", unit: "°C", color: "#F97316", fixed: true },
+          { key: "humi_rh", label: "湿度", unit: "%RH", color: "#38BDF8", fixed: true },
         ],
       },
     ];
@@ -251,22 +247,14 @@
     }
 
     function updateHoverUI(cfg, state, hoverIdx) {
-      const hoverEl = document.getElementById(cfg.hoverId);
       const tipEl = document.getElementById(cfg.tipId);
       if (hoverIdx == null || !state || !state.hasData || hoverIdx < 0 || hoverIdx >= seriesData.length) {
-        hoverEl.textContent = "悬停查看数值";
         tipEl.style.display = "none";
         return;
       }
 
       const pt = seriesData[hoverIdx];
       const timeText = fmtTime(pt.ts, true);
-      const headParts = cfg.lines.map((ln) => {
-        const valStr = fmtLineVal(pt[ln.key], ln.fixed);
-        return `<span style="color:${ln.color}">${ln.label} ${valStr}</span>`;
-      });
-      hoverEl.innerHTML = `${timeText} · ${headParts.join(" / ")}`;
-
       const rowsHtml = cfg.lines.map((ln) => {
         const valStr = fmtLineVal(pt[ln.key], ln.fixed);
         return `<div class="tt-row"><span class="tt-name"><span class="tt-dot" style="background:${ln.color}"></span>${ln.label}</span><span class="tt-val">${valStr}</span></div>`;
