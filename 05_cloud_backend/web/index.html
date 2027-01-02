@@ -94,8 +94,8 @@
     <div class="toolbar">
       <div class="tabs" id="rangeTabs">
         <button class="tab" data-range="1h">1H</button>
-        <button class="tab" data-range="8h">8H</button>
-        <button class="tab active" data-range="24h">24H</button>
+        <button class="tab active" data-range="8h">8H</button>
+        <button class="tab" data-range="24h">24H</button>
         <button class="tab" data-range="7d">7D</button>
         <button class="tab" data-range="30d">30D</button>
       </div>
@@ -131,7 +131,7 @@
     const GB_COLORS = ["#22C55E", "#EAB308", "#F97316", "#EF4444", "#A855F7", "#C81E4E"];
     const GB_LABELS = ["空气优", "空气良", "轻度污染", "中度污染", "重度污染", "严重污染"];
 
-    let activeRange = "24h";
+    let activeRange = "8h";
     let latestPoint = null;
     let latestServerSkew = 0;
     let lastSeriesBucketTs = 0;
