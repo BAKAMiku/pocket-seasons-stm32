@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>桌面四季 · 云端环境监测</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 20px 16px 40px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+    h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: 0.3px; }
+    .meta { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+    .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #fff; background: #475569; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .card .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .card .val { font-size: 30px; font-weight: 700; letter-spacing: -0.5px; }
+    .card .unit { font-size: 13px; color: var(--muted); margin-left: 4px; font-weight: 500; }
+    .card .sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .tabs { display: flex; gap: 6px; }
+    .tab {
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+    }
+    .tab.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 650; }
+    .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+    .chart-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 13px; }
+    canvas { width: 100%; height: 200px; display: block; }
+    .summary-bar { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>桌面四季 · 云端环境监测</h1>
+        <div class="meta">
+          <span id="statusText">初始化中...</span>
+          <span id="ageText">--</span>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="airBadge" class="pill">等待数据</span>
+        <button class="tab" id="btnRefresh" type="button">立即刷新</button>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="card">
+        <div class="label">CO₂ 浓度</div>
+        <div class="val" id="vCo2">--<span class="unit">ppm</span></div>
+        <div class="sub" id="sCo2">等待上报</div>
+      </div>
+      <div class="card">
+        <div class="label">温度</div>
+        <div class="val" id="vTemp">--<span class="unit">°C</span></div>
+        <div class="sub" id="sTemp">等待上报</div>
+      </div>
+      <div class="card">
+        <div class="label">相对湿度</div>
+        <div class="val" id="vHumi">--<span class="unit">%RH</span></div>
+        <div class="sub" id="sHumi">等待上报</div>
+      </div>
+      <div class="card">
+        <div class="label">PM2.5 / PM10</div>
+        <div class="val" id="vPm">--<span class="unit">µg/m³</span></div>
+        <div class="sub" id="sPm">等待上报</div>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="tabs" id="rangeTabs">
+        <button class="tab" data-range="1h">1H</button>
+        <button class="tab" data-range="8h">8H</button>
+        <button class="tab active" data-range="24h">24H</button>
+        <button class="tab" data-range="7d">7D</button>
+        <button class="tab" data-range="30d">30D</button>
+      </div>
+      <div class="summary-bar" id="summaryBar">24h 统计加载中...</div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-head"><strong>CO₂ (ppm)</strong><span id="hoverCo2" style="color:var(--muted)">悬停查看数值</span></div>
+      <canvas id="cCo2"></canvas>
+    </div>
+    <div class="chart-card">
+      <div class="chart-head"><strong>温度 (°C) & 湿度 (%RH)</strong><span id="hoverTrh" style="color:var(--muted)">悬停查看数值</span></div>
+      <canvas id="cTrh"></canvas>
+    </div>
+    <div class="chart-card">
+      <div class="chart-head"><strong>PM2.5 & PM10 (µg/m³)</strong><span id="hoverPm" style="color:var(--muted)">悬停查看数值</span></div>
+      <canvas id="cPm"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const DEVICE_ID = "pocket-seasons-01";
+    const TZ = "Asia/Shanghai";
+    const GB_COLORS = ["#22C55E", "#EAB308", "#F97316", "#EF4444", "#A855F7", "#C81E4E"];
+    const GB_LABELS = ["空气优", "空气良", "轻度污染", "中度污染", "重度污染", "严重污染"];
+
+    let activeRange = "24h";
+    let latestPoint = null;
+    let latestServerSkew = 0;
+    let lastSeriesBucketTs = 0;
+    let seriesData = [];
+    let pollTimer = null;
+
+    const co2Grade = (v) => v <= 1000 ? 0 : v <= 1500 ? 1 : v <= 2000 ? 2 : 3;
+    const pm25Grade = (v) => v <= 35 ? 0 : v <= 75 ? 1 : v <= 115 ? 2 : v <= 150 ? 3 : v <= 250 ? 4 : 5;
+    const pm10Grade = (v) => v <= 50 ? 0 : v <= 150 ? 1 : v <= 250 ? 2 : v <= 350 ? 3 : v <= 420 ? 4 : 5;
+
+    function fmtTime(ts, withDate) {
+      const d = new Date(ts * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      const t = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      return withDate ? `${d.getMonth() + 1}/${d.getDate()} ${t}` : t;
+    }
+
+    function updateAgeDisplay() {
+      const el = document.getElementById("ageText");
+      if (!latestPoint) { el.textContent = "暂无云端样本"; return; }
+      const estNow = Math.floor(Date.now() / 1000) + latestServerSkew;
+      const age = estNow - latestPoint.ts;
+      if (age < 0) {
+        el.innerHTML = `<span class="err">时钟异常（领先 ${Math.abs(age)}s）</span>`;
+      } else if (age <= 120) {
+        el.textContent = `云端正常 · ${age}s 前 (${fmtTime(latestPoint.ts, false)})`;
+      } else if (age <= 300) {
+        el.textContent = `云端延迟 · ${age}s 前 (${fmtTime(latestPoint.ts, true)})`;
+      } else {
+        el.innerHTML = `<span class="err">采样中断 · ${age}s 无新样本 (${fmtTime(latestPoint.ts, true)})</span>`;
+      }
+    }
+
+    function renderLatest(data) {
+      if (data.server_ts) {
+        latestServerSkew = data.server_ts - Math.floor(Date.now() / 1000);
+      }
+      const pt = data.point;
+      latestPoint = pt;
+      const badge = document.getElementById("airBadge");
+      if (!pt) {
+        badge.textContent = "暂无数据";
+        badge.style.background = "#475569";
+        updateAgeDisplay();
+        return;
+      }
+      const grades = [];
+      if (pt.co2 != null) {
+        const g = co2Grade(pt.co2);
+        grades.push(g);
+        document.getElementById("vCo2").innerHTML = `<span style="color:${GB_COLORS[g]}">${pt.co2}</span><span class="unit">ppm</span>`;
+        document.getElementById("sCo2").textContent = pt.est ? "估算时间点" : "实时有效";
+      } else {
+        document.getElementById("vCo2").innerHTML = `--<span class="unit">ppm</span>`;
+        document.getElementById("sCo2").textContent = "预热/无效";
+      }
+      document.getElementById("vTemp").innerHTML = pt.temp_c != null ? `${pt.temp_c.toFixed(1)}<span class="unit">°C</span>` : `--<span class="unit">°C</span>`;
+      document.getElementById("sTemp").textContent = pt.temp_c != null ? "有效" : "无效";
+      document.getElementById("vHumi").innerHTML = pt.humi_rh != null ? `${pt.humi_rh.toFixed(1)}<span class="unit">%RH</span>` : `--<span class="unit">%RH</span>`;
+      document.getElementById("sHumi").textContent = pt.humi_rh != null ? "有效" : "无效";
+
+      if (pt.pm25 != null || pt.pm10 != null) {
+        const p25 = pt.pm25 != null ? `<span style="color:${GB_COLORS[pm25Grade(pt.pm25)]}">${pt.pm25}</span>` : "--";
+        const p10 = pt.pm10 != null ? `<span style="color:${GB_COLORS[pm10Grade(pt.pm10)]}">${pt.pm10}</span>` : "--";
+        if (pt.pm25 != null) grades.push(pm25Grade(pt.pm25));
+        if (pt.pm10 != null) grades.push(pm10Grade(pt.pm10));
+        document.getElementById("vPm").innerHTML = `${p25} / ${p10}<span class="unit">µg/m³</span>`;
+        document.getElementById("sPm").textContent = "有效";
+      } else {
+        document.getElementById("vPm").innerHTML = `--<span class="unit">µg/m³</span>`;
+        document.getElementById("sPm").textContent = "预热/休眠中";
+      }
+
+      if (grades.length) {
+        const w = Math.max(...grades);
+        badge.textContent = GB_LABELS[w];
+        badge.style.background = GB_COLORS[w];
+      } else {
+        badge.textContent = "无效";
+        badge.style.background = "#475569";
+      }
+      updateAgeDisplay();
+    }
+
+    function drawChart(canvasId, points, lines) {
+      const canvas = document.getElementById(canvasId);
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth || 600;
+      const h = 200;
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const pad = { l: 44, r: 14, t: 12, b: 24 };
+      const cw = w - pad.l - pad.r;
+      const ch = h - pad.t - pad.b;
+
+      let vals = [];
+      for (const p of points) for (const ln of lines) if (p[ln.key] != null) vals.push(p[ln.key]);
+      if (!vals.length) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "13px system-ui";
+        ctx.fillText("当前时间窗暂无有效样本", pad.l + 10, pad.t + ch / 2);
+        return;
+      }
+      let minV = Math.min(...vals), maxV = Math.max(...vals);
+      if (minV === maxV) { minV -= 1; maxV += 1; }
+      const margin = (maxV - minV) * 0.1;
+      minV -= margin; maxV += margin;
+
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px system-ui";
+      for (let i = 0; i <= 3; i++) {
+        const y = pad.t + (ch * i) / 3;
+        const v = maxV - ((maxV - minV) * i) / 3;
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        ctx.fillText(v.toFixed(v >= 100 ? 0 : 1), 4, y + 4);
+      }
+
+      const n = points.length;
+      const xOf = (idx) => pad.l + (n > 1 ? (idx / (n - 1)) * cw : cw / 2);
+      const yOf = (v) => pad.t + ch - ((v - minV) / (maxV - minV)) * ch;
+
+      for (const ln of lines) {
+        ctx.strokeStyle = ln.color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let penDown = false;
+        for (let i = 0; i < n; i++) {
+          const v = points[i][ln.key];
+          if (v == null) { penDown = false; continue; }
+          const x = xOf(i), y = yOf(v);
+          if (!penDown) { ctx.moveTo(x, y); penDown = true; } else { ctx.lineTo(x, y); }
+        }
+        ctx.stroke();
+      }
+
+      // X-axis endpoints
+      if (n > 0) {
+        const withDate = activeRange === "7d" || activeRange === "30d";
+        ctx.fillStyle = "#94a3b8";
+        ctx.fillText(fmtTime(points[0].ts, withDate), pad.l, h - 6);
+        const endLbl = fmtTime(points[n - 1].ts, withDate);
+        ctx.fillText(endLbl, w - pad.r - ctx.measureText(endLbl).width, h - 6);
+      }
+    }
+
+    function renderAllCharts() {
+      drawChart("cCo2", seriesData, [{ key: "co2", color: "#38bdf8" }]);
+      drawChart("cTrh", seriesData, [
+        { key: "temp_c", color: "#f97316" },
+        { key: "humi_rh", color: "#22c55e" },
+      ]);
+      drawChart("cPm", seriesData, [
+        { key: "pm25", color: "#eab308" },
+        { key: "pm10", color: "#a855f7" },
+      ]);
+    }
+
+    async function fetchSeriesAndSummary() {
+      const [rSer, rSum] = await Promise.all([
+        fetch(`/web-api/series?device_id=${encodeURIComponent(DEVICE_ID)}&range=${activeRange}&tz=${encodeURIComponent(TZ)}`),
+        fetch(`/web-api/summary?device_id=${encodeURIComponent(DEVICE_ID)}&hours=24&tz=${encodeURIComponent(TZ)}`),
+      ]);
+      if (rSer.ok) {
+        const d = await rSer.json();
+        seriesData = d.points || [];
+        if (seriesData.length) lastSeriesBucketTs = seriesData[seriesData.length - 1].ts;
+        renderAllCharts();
+      }
+      if (rSum.ok) {
+        const s = await rSum.json();
+        const c = s.channels?.co2;
+        const p = s.channels?.pm25;
+        document.getElementById("summaryBar").textContent =
+          `24h CO₂ 均值 ${c?.avg != null ? Math.round(c.avg) : "--"} / 峰值 ${c?.max ?? "--"} ppm (覆盖 ${c?.coverage_pct ?? 0}%) · ` +
+          `PM2.5 均值 ${p?.avg != null ? p.avg.toFixed(1) : "--"} µg/m³ (覆盖 ${p?.coverage_pct ?? 0}%)`;
+      }
+    }
+
+    async function pollLatest(forceSeries = false) {
+      if (document.hidden && !forceSeries) return;
+      try {
+        const r = await fetch(`/web-api/latest?device_id=${encodeURIComponent(DEVICE_ID)}`);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const d = await r.json();
+        renderLatest(d);
+        document.getElementById("statusText").textContent = `设备 ${DEVICE_ID} · 已连接云端`;
+        const ptTs = d.point?.ts || 0;
+        if (forceSeries || (ptTs > lastSeriesBucketTs && ptTs - lastSeriesBucketTs >= 60)) {
+          await fetchSeriesAndSummary();
+        }
+      } catch (e) {
+        document.getElementById("statusText").innerHTML = `<span class="err">拉取失败：${e.message}</span>`;
+      }
+    }
+
+    document.getElementById("rangeTabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-range]");
+      if (!btn) return;
+      activeRange = btn.dataset.range;
+      document.querySelectorAll("#rangeTabs .tab").forEach((b) => b.classList.toggle("active", b === btn));
+      fetchSeriesAndSummary();
+    });
+    document.getElementById("btnRefresh").addEventListener("click", () => pollLatest(true));
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) pollLatest(false); });
+    window.addEventListener("resize", renderAllCharts);
+
+    setInterval(updateAgeDisplay, 1000);
+    pollLatest(true);
+    pollTimer = setInterval(() => pollLatest(false), 30000);
+  </script>
+</body>
+</html>

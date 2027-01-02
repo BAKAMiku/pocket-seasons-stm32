@@ -40,6 +40,7 @@ MAX_CLOCK_SKEW_SEC = 366 * 86400
 
 SRC_LIVE = 0
 SRC_HOT_BACKFILL = 1
+SRC_CLOUD = 3
 
 
 def default_local_tz_offset_sec() -> int:
@@ -183,6 +184,22 @@ class EnvStore:
                     pm10             INTEGER NULL,
                     status_mask      INTEGER NOT NULL,
                     PRIMARY KEY (bucket_start_ts, bucket_width_sec)
+                )
+                """
+            )
+            # 云端增量同步游标表（按 base_url + device_id + dataset_version 隔离，v1.3 §6.1 / P1-4）
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cloud_sync_state (
+                    base_url        TEXT    NOT NULL,
+                    device_id       TEXT    NOT NULL,
+                    dataset_version TEXT    NOT NULL,
+                    last_synced_id  INTEGER NOT NULL DEFAULT 0,
+                    initial_min_ts  INTEGER NULL,
+                    snapshot_max_id INTEGER NULL,
+                    initial_done    INTEGER NOT NULL DEFAULT 0,
+                    last_sync_ok_ts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (base_url, device_id, dataset_version)
                 )
                 """
             )
@@ -785,6 +802,187 @@ class EnvStore:
                     tmp_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+
+    def backup_database_online(self, backup_path: Optional[Path | str] = None) -> Path:
+        """首次启用云端模式前调用 SQLite 在线备份保留旧库（v1.3 P1-4）。"""
+        if backup_path is None:
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_path = self.db_path.parent / f"{self.db_path.stem}_pre_cloud_{stamp}{self.db_path.suffix}"
+        else:
+            out_path = Path(backup_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            dst = sqlite3.connect(str(out_path))
+            try:
+                self._conn.backup(dst)
+            finally:
+                dst.close()
+        return out_path
+
+    def get_cloud_sync_state(
+        self,
+        base_url: str,
+        device_id: str,
+        dataset_version: str,
+    ) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT base_url, device_id, dataset_version, last_synced_id,
+                       initial_min_ts, snapshot_max_id, initial_done, last_sync_ok_ts
+                FROM cloud_sync_state
+                WHERE base_url = ? AND device_id = ? AND dataset_version = ?
+                """,
+                (base_url, device_id, dataset_version),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "base_url": row[0],
+            "device_id": row[1],
+            "dataset_version": row[2],
+            "last_synced_id": int(row[3]),
+            "initial_min_ts": None if row[4] is None else int(row[4]),
+            "snapshot_max_id": None if row[5] is None else int(row[5]),
+            "initial_done": bool(row[6]),
+            "last_sync_ok_ts": int(row[7]),
+        }
+
+    def get_latest_cloud_sync_state(self, base_url: str, device_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT base_url, device_id, dataset_version, last_synced_id,
+                       initial_min_ts, snapshot_max_id, initial_done, last_sync_ok_ts
+                FROM cloud_sync_state
+                WHERE base_url = ? AND device_id = ?
+                ORDER BY last_sync_ok_ts DESC, last_synced_id DESC
+                LIMIT 1
+                """,
+                (base_url, device_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "base_url": row[0],
+            "device_id": row[1],
+            "dataset_version": row[2],
+            "last_synced_id": int(row[3]),
+            "initial_min_ts": None if row[4] is None else int(row[4]),
+            "snapshot_max_id": None if row[5] is None else int(row[5]),
+            "initial_done": bool(row[6]),
+            "last_sync_ok_ts": int(row[7]),
+        }
+
+    def commit_cloud_sync_page(
+        self,
+        *,
+        base_url: str,
+        device_id: str,
+        dataset_version: str,
+        points: Sequence[dict],
+        next_id: int,
+        initial_min_ts: Optional[int],
+        snapshot_max_id: Optional[int],
+        initial_done: bool,
+        sync_ok_ts: int,
+    ) -> int:
+        """
+        在同一个 SQLite 事务中原子写入本页云端样本与推进 last_synced_id 游标。
+        任一步失败即整页回滚，绝不提前推进游标（v1.3 §6.1 / CR06）。
+        """
+        written = 0
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                for pt in points:
+                    ts = int(pt["ts"])
+                    st = int(pt["st"])
+                    co2 = None if pt.get("co2") is None else int(pt["co2"])
+                    temp_c = None if pt.get("temp_c") is None else float(pt["temp_c"])
+                    humi_rh = None if pt.get("humi_rh") is None else float(pt["humi_rh"])
+                    pm25 = None if pt.get("pm25") is None else int(pt["pm25"])
+                    pm10 = None if pt.get("pm10") is None else int(pt["pm10"])
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO env_samples
+                            (ts, co2_ppm, temp_c, humi_rh, pm25, pm10, status_mask, source_type)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (ts, co2, temp_c, humi_rh, pm25, pm10, st, SRC_CLOUD),
+                    )
+                    written += 1
+
+                self._conn.execute(
+                    """
+                    INSERT INTO cloud_sync_state (
+                        base_url, device_id, dataset_version, last_synced_id,
+                        initial_min_ts, snapshot_max_id, initial_done, last_sync_ok_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(base_url, device_id, dataset_version) DO UPDATE SET
+                        last_synced_id  = excluded.last_synced_id,
+                        initial_min_ts  = excluded.initial_min_ts,
+                        snapshot_max_id = excluded.snapshot_max_id,
+                        initial_done    = excluded.initial_done,
+                        last_sync_ok_ts = excluded.last_sync_ok_ts
+                    """,
+                    (
+                        base_url,
+                        device_id,
+                        dataset_version,
+                        int(next_id),
+                        None if initial_min_ts is None else int(initial_min_ts),
+                        None if snapshot_max_id is None else int(snapshot_max_id),
+                        1 if initial_done else 0,
+                        int(sync_ok_ts),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+        return written
+
+    def audit_cloud_overlap(self, cloud_points: Sequence[dict]) -> List[dict]:
+        """
+        对旧本地库与云端重叠时段输出差异清单（不盲目按 ±2s 删除近邻样本，v1.3 P1-4）。
+        """
+        diffs: List[dict] = []
+        with self._lock:
+            for pt in cloud_points:
+                ts = int(pt["ts"])
+                row = self._conn.execute(
+                    "SELECT co2_ppm, temp_c, humi_rh, pm25, pm10, status_mask, source_type "
+                    "FROM env_samples WHERE ts = ?",
+                    (ts,),
+                ).fetchone()
+                if row is None:
+                    continue
+                if (
+                    row[0] != pt.get("co2")
+                    or row[3] != pt.get("pm25")
+                    or row[4] != pt.get("pm10")
+                    or int(row[5]) != int(pt.get("st", 0))
+                ):
+                    diffs.append(
+                        {
+                            "ts": ts,
+                            "local": {
+                                "co2": row[0],
+                                "temp_c": row[1],
+                                "humi_rh": row[2],
+                                "pm25": row[3],
+                                "pm10": row[4],
+                                "st": row[5],
+                                "source_type": row[6],
+                            },
+                            "cloud": pt,
+                        }
+                    )
+        return diffs
 
     def close(self) -> None:
         with self._lock:

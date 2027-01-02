@@ -53,6 +53,13 @@ class AppConfig:
     chart_range_hours: float = 8.0
     chart_normalized: bool = False
     minimize_to_tray_on_close: bool = True
+    # 云端增量同步配置（桌面端唯一环境数据来源；READ_TOKEN 由 Windows DPAPI 单独加密存储，不写入本 JSON）
+    cloud_sync_enabled: bool = True
+    cloud_base_url: str = "https://8.235.86.75"
+    cloud_device_id: str = "pocket-seasons-01"
+    cloud_ca_file: str = ""
+    cloud_poll_interval_sec: float = 30.0
+    cloud_initial_days: int = 30
 
     def effective_wifi_security(self) -> str:
         """返回当前 Wi-Fi 配置实际生效的安全模式：plain | tls | mtls。"""

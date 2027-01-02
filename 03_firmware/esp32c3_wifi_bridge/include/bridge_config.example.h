@@ -27,3 +27,24 @@
 // 客户端无下行数据空闲超时（ms）：PC 伴侣默认 1 s 推一次数据、STM32 10 s 判离线；
 // 若 15 s 无任何下行字节，主动关闭半开死连接，防止单客户端锁死阻止 PC 重连
 #define BRIDGE_CLIENT_IDLE_TIMEOUT_MS 15000UL
+
+// ===== 云端直传配置（方案 v1.3 · 阶段 0 / 阶段 B） =====
+// 1 = 启用 ESP32-C3 旁路解析 0x83 + NTP 校时 + HTTPS 批量直传
+// 0 = 仅保留局域网 TCP 桥接
+#define CLOUD_SYNC_ENABLE             0
+#define CLOUD_HOST                    "8.235.86.75"
+#define CLOUD_PORT                    443
+#define CLOUD_BATCH_PATH              "/api/v1/env/batch"
+#define CLOUD_DEVICE_ID               "pocket-seasons-01"
+#define CLOUD_INGEST_TOKEN            "YOUR_32BYTE_INGEST_TOKEN"
+
+// 默认 60 s 批量上传（可配 30 s）；单批最多 30 条；队列阶梯可按阶段 0 实测选 360 / 720 / 1800
+#define CLOUD_UPLOAD_INTERVAL_MS      60000UL
+#define CLOUD_QUEUE_CAP               720
+
+// 强制服务端根 CA 校验（严禁生产使用 setInsecure()）
+// 将远端 /home/zachary/pocket-seasons-root-ca.crt 内容填入此宏（或 bridge_certs.h）
+#define CLOUD_ROOT_CA_PEM \
+"-----BEGIN CERTIFICATE-----\n" \
+"REPLACE_WITH_POCKET_SEASONS_ROOT_CA_PEM\n" \
+"-----END CERTIFICATE-----\n"

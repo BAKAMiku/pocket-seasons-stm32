@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.3",
+  "description": "Executable statistics baseline vectors covering missing buckets, weighted averages, late backfill recalculation, and idempotent re-submission (v1.3 P1-1 / CR16).",
+  "device_id": "pocket-seasons-01",
+  "window_start_ts": 1767330000,
+  "window_end_ts": 1767330180,
+  "sample_interval_sec": 5,
+  "expected_total_samples": 36,
+  "initial_samples": [
+    {"ts": 1767330000, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330005, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330010, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330015, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330020, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330025, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330030, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330035, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330040, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330045, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330050, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330055, "co2": 600, "temp_x10": 230, "humi_x10": 450, "pm25": 10, "pm10": 15, "st": 7},
+    {"ts": 1767330060, "co2": 1200, "temp_x10": 240, "humi_x10": 460, "pm25": 20, "pm10": 30, "st": 7}
+  ],
+  "expected_initial": {
+    "co2_weighted_avg": 646.1538,
+    "co2_max": 1200,
+    "co2_min": 600,
+    "co2_valid_cnt": 13,
+    "co2_coverage_pct": 36.11,
+    "third_minute_bucket_ts": 1767330120,
+    "third_minute_co2": null
+  },
+  "late_backfill_samples": [
+    {"ts": 1767330065, "co2": 1200, "temp_x10": 240, "humi_x10": 460, "pm25": 0, "pm10": 0, "st": 6}
+  ],
+  "expected_after_late_backfill": {
+    "co2_weighted_avg": 685.7143,
+    "co2_valid_cnt": 14,
+    "co2_coverage_pct": 38.89,
+    "pm25_valid_cnt": 13,
+    "pm25_coverage_pct": 36.11
+  }
+}

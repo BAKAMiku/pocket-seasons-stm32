@@ -23,6 +23,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 import app_config as app_config_mod
 from app_config import AppConfig
+from cloud_credentials import load_cloud_read_token
+from cloud_sync import CloudSyncStatus, CloudSyncWorker
 from companion_engine import CompanionEngine, ConnectionSnapshot, StorageStatusSnapshot
 from desktop_app.display_state import DisplayStateModel
 from desktop_app.history_jobs import HistoryJobManager
@@ -96,6 +98,8 @@ class EngineSignals(QObject):
     backfill_completed = Signal(object)
     storage_status_changed = Signal(object)
     data_committed = Signal(str)
+    cloud_sync_status = Signal(object)
+    cloud_data_committed = Signal(int)
 
 
 class PocketSeasonsApp:
@@ -132,6 +136,10 @@ class PocketSeasonsApp:
         self._jobs = HistoryJobManager(self._store)
         self._signals = EngineSignals()
         self._notified_tray_once = False
+        self._cloud_worker: Optional[CloudSyncWorker] = None
+        # 桌面端仅保留云端环境数据同步，不再通过 Wi-Fi 拉取设备环境数据
+        self._config.cloud_sync_enabled = True
+        self._display_state.set_cloud_mode(True)
 
         self._window = MainWindow(
             self._config,
@@ -146,9 +154,9 @@ class PocketSeasonsApp:
             config=self._config,
             store=self._store,
             on_connection=self._signals.connection_changed.emit,
-            on_env=self._signals.env_received.emit,
+            on_env=None,       # 桌面端不经 Wi-Fi 拉取 0x83 环境数据，仅由 CloudSyncWorker 同步
             on_mcu_status=self._signals.mcu_status_updated.emit,
-            on_backfill=self._signals.backfill_completed.emit,
+            on_backfill=None,  # 桌面端不经 Wi-Fi 执行 0x0C/0x87 补传
             on_storage_status=self._signals.storage_status_changed.emit,
             on_data_committed=self._signals.data_committed.emit,
             clock=clock,
@@ -161,6 +169,8 @@ class PocketSeasonsApp:
         self._signals.backfill_completed.connect(self._window.on_backfill_completed)
         self._signals.storage_status_changed.connect(self._on_storage_status_changed)
         self._signals.data_committed.connect(self._window.on_data_committed)
+        self._signals.cloud_sync_status.connect(self._on_cloud_sync_status)
+        self._signals.cloud_data_committed.connect(self._on_cloud_data_committed)
 
         # 绑定主窗信号
         self._window.config_updated.connect(self._on_config_updated)
@@ -186,6 +196,7 @@ class PocketSeasonsApp:
         self._refresh_tray_view()
         if auto_start_engine:
             self._engine.start()
+            self._reconfigure_cloud_worker(start_now=True)
 
         if not start_minimized:
             self.show_window()
@@ -243,7 +254,7 @@ class PocketSeasonsApp:
 
         menu.addSeparator()
 
-        self._act_wifi = QAction(f"Wi-Fi 无线桥 ({self._config.tcp_address})", menu)
+        self._act_wifi = QAction(f"Wi-Fi 无线桥 (仅监控/控音 · {self._config.tcp_address})", menu)
         self._act_wifi.setCheckable(True)
         self._act_wifi.setChecked(self._config.mode == "wifi")
         self._act_wifi.triggered.connect(lambda: self._switch_mode("wifi"))
@@ -310,14 +321,61 @@ class PocketSeasonsApp:
         self._window.on_storage_status_changed(snap)
         self._refresh_tray_view()
 
+    def _on_cloud_sync_status(self, status: CloudSyncStatus) -> None:
+        self._window.on_cloud_sync_status(status)
+        self._refresh_tray_view()
+
+    def _on_cloud_data_committed(self, count: int) -> None:
+        if count > 0:
+            self._window.on_data_committed("cloud")
+            if self._window.isVisible():
+                self._window.refresh_chart(include_counts=True)
+
+    def _reconfigure_cloud_worker(self, *, start_now: bool = True) -> None:
+        if self._cloud_worker is not None:
+            try:
+                self._cloud_worker.shutdown(timeout=2.0)
+            except Exception:
+                pass
+            self._cloud_worker = None
+
+        self._display_state.set_cloud_mode(True)
+        if not start_now:
+            self._window.render_display_state()
+            self._refresh_tray_view()
+            return
+
+        token = load_cloud_read_token()
+        self._cloud_worker = CloudSyncWorker(
+            store=self._store,
+            base_url=self._config.cloud_base_url,
+            device_id=self._config.cloud_device_id,
+            read_token=token,
+            ca_cert_path=self._config.cloud_ca_file,
+            poll_interval_sec=self._config.cloud_poll_interval_sec,
+            initial_days=self._config.cloud_initial_days,
+            on_status=self._signals.cloud_sync_status.emit,
+            on_committed=self._signals.cloud_data_committed.emit,
+        )
+        self._cloud_worker.start()
+
     def _refresh_tray_view(self) -> None:
         conn = self._display_state.conn
         ev_fresh = self._display_state.env_freshness()
-        icon_state = "stale" if (conn.state == "connected" and ev_fresh.state == "stale") else conn.state
+        if conn.state == "connected":
+            icon_state = "stale" if ev_fresh.state == "stale" else "connected"
+        elif ev_fresh.state == "cloud_normal":
+            icon_state = "connected"
+        elif ev_fresh.state in ("cloud_delayed", "sampling_interrupted"):
+            icon_state = "stale"
+        else:
+            icon_state = conn.state
         self._tray.setIcon(create_tray_icon(icon_state))
         if conn.state == "connected":
             extra = f" · {ev_fresh.label}" if ev_fresh.state == "stale" else ""
             self._act_status.setText(f"● 已连接 {conn.endpoint} ({conn.fw_version}){extra}")
+        elif ev_fresh.state in ("cloud_normal", "cloud_delayed", "sampling_interrupted"):
+            self._act_status.setText(f"● {ev_fresh.label}")
         elif conn.state == "connecting":
             self._act_status.setText(f"● 正在连接 {conn.endpoint}...")
         elif conn.state == "stopped":
@@ -346,13 +404,24 @@ class PocketSeasonsApp:
         self._sync_config_to_all(old_cfg=old_cfg)
 
     def _sync_config_to_all(self, *, old_cfg: Optional[AppConfig] = None) -> None:
-        self._act_wifi.setText(f"Wi-Fi 无线桥 ({self._config.tcp_address})")
+        self._act_wifi.setText(f"Wi-Fi 无线桥 (仅监控/控音 · {self._config.tcp_address})")
         self._act_wifi.setChecked(self._config.mode == "wifi")
         self._act_autostart.setChecked(app_config_mod.is_autostart_enabled())
         self._window.update_config_ref(self._config)
         # 仅当活动链路参数实际变化时才触发重连（APP-05）
         need_reconnect = old_cfg is None or (old_cfg.active_link_key() != self._config.active_link_key())
         self._engine.apply_config(self._config, reconnect=need_reconnect)
+        # 云端同步参数变化时独立重启 CloudSyncWorker，不打断局域网连接
+        cloud_key = lambda c: (
+            bool(c.cloud_sync_enabled),
+            c.cloud_base_url,
+            c.cloud_device_id,
+            c.cloud_ca_file,
+            float(c.cloud_poll_interval_sec),
+            int(c.cloud_initial_days),
+        )
+        if old_cfg is None or cloud_key(old_cfg) != cloud_key(self._config):
+            self._reconfigure_cloud_worker(start_now=True)
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         ok = app_config_mod.set_autostart_enabled(bool(checked))
@@ -377,6 +446,12 @@ class PocketSeasonsApp:
         self._tray.hide()
 
         jobs_ok = self._window.shutdown_jobs(timeout=timeout) and self._jobs.shutdown(timeout=timeout)
+        if self._cloud_worker is not None:
+            try:
+                self._cloud_worker.shutdown(timeout=timeout)
+            except Exception:
+                pass
+            self._cloud_worker = None
         engine_ok = self._engine.stop(timeout=timeout)
 
         # 仅确认读/写线程全部退出后才关闭 SQLite，避免关库后并发读写异常

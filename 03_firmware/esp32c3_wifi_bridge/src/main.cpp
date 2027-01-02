@@ -10,9 +10,12 @@
 
 #include <Arduino.h>
 #include <HardwareSerial.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <lwip/sockets.h>
+#include <time.h>
 
 #if __has_include("bridge_config.h")
 #include "bridge_config.h"
@@ -20,8 +23,38 @@
 #include "bridge_config.example.h"
 #endif
 
+#include "cloud_uplink.h"
+
 #ifndef BRIDGE_CLIENT_IDLE_TIMEOUT_MS
 #define BRIDGE_CLIENT_IDLE_TIMEOUT_MS 15000UL
+#endif
+
+#ifndef CLOUD_SYNC_ENABLE
+#define CLOUD_SYNC_ENABLE 0
+#endif
+#ifndef CLOUD_QUEUE_CAP
+#define CLOUD_QUEUE_CAP 720
+#endif
+#ifndef CLOUD_UPLOAD_INTERVAL_MS
+#define CLOUD_UPLOAD_INTERVAL_MS 60000UL
+#endif
+#ifndef CLOUD_HOST
+#define CLOUD_HOST "8.235.86.75"
+#endif
+#ifndef CLOUD_PORT
+#define CLOUD_PORT 443
+#endif
+#ifndef CLOUD_BATCH_PATH
+#define CLOUD_BATCH_PATH "/api/v1/env/batch"
+#endif
+#ifndef CLOUD_DEVICE_ID
+#define CLOUD_DEVICE_ID "pocket-seasons-01"
+#endif
+#ifndef CLOUD_INGEST_TOKEN
+#define CLOUD_INGEST_TOKEN ""
+#endif
+#ifndef CLOUD_ROOT_CA_PEM
+#define CLOUD_ROOT_CA_PEM ""
 #endif
 
 #if BRIDGE_ENABLE_MTLS
@@ -251,15 +284,243 @@ struct StmUplinkFilter {
 
 StmUplinkFilter g_uplinkFilter;
 
-// 向 STM32 上报独立 Wi-Fi 状态帧（0x0D，4B 负载），仅在串口下行静默空隙发送，避免插断 PC 帧
+#if CLOUD_SYNC_ENABLE
+ps_cloud::EnvTelemetrySniffer               g_envSniffer;
+ps_cloud::CloudEnvQueue<CLOUD_QUEUE_CAP>    g_cloudQueue;
+SemaphoreHandle_t                           g_cloudMutex      = nullptr;
+bool                                        g_ntpConfigured   = false;
+uint32_t                                    g_lastNtpCheckUtc = 0;
+
+void feedCloudEnvByte(uint8_t b, uint32_t nowMs) {
+    ps_cloud::CloudEnvPoint pt = {};
+    if (!g_envSniffer.feed(b, nowMs, pt)) {
+        return;
+    }
+    time_t utcNow = time(nullptr);
+    if (utcNow >= (time_t)ps_cloud::MIN_VALID_UTC) {
+        pt.ts = (uint32_t)utcNow;
+    } else {
+        pt.ts = 0; // wait for first NTP anchor backfill
+    }
+    if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        g_cloudQueue.push(pt);
+        xSemaphoreGive(g_cloudMutex);
+    }
+}
+
+void cloudUploadTask(void* /*arg*/) {
+    static char jsonBuf[7168];
+    uint32_t lastUploadMs  = 0;
+    uint32_t lastDiagMs    = 0;
+    uint32_t backoffMs     = 0;
+    uint32_t nextRetryMs   = 0;
+    size_t   batchLimit    = ps_cloud::MAX_BATCH_POINTS;
+
+    for (;;) {
+        const uint32_t nowMs = millis();
+        const bool wifiOk = (WiFi.status() == WL_CONNECTED);
+
+        if (wifiOk && !g_ntpConfigured) {
+            configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org", "time.google.com");
+            g_ntpConfigured = true;
+            Serial.println("[CLOUD] NTP configured (multi-source UTC)");
+        }
+
+        // Check NTP anchor & detect large jumps/rollbacks
+        time_t utcNow = time(nullptr);
+        if (utcNow >= (time_t)ps_cloud::MIN_VALID_UTC) {
+            const uint32_t curUtc = (uint32_t)utcNow;
+            if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                if (!g_cloudQueue.hasNtpAnchor()) {
+                    size_t filled = g_cloudQueue.applyNtpAnchor(curUtc, nowMs);
+                    Serial.printf("[CLOUD] NTP anchor acquired utc=%lu backfilled=%u\n",
+                                  (unsigned long)curUtc, (unsigned)filled);
+                } else if (g_lastNtpCheckUtc > 0 && curUtc + 10UL < g_lastNtpCheckUtc) {
+                    g_cloudQueue.noteClockJump();
+                    Serial.printf("[CLOUD] Clock rollback detected prev=%lu cur=%lu\n",
+                                  (unsigned long)g_lastNtpCheckUtc, (unsigned long)curUtc);
+                }
+                g_lastNtpCheckUtc = curUtc;
+                xSemaphoreGive(g_cloudMutex);
+            }
+        }
+
+        // Periodic Stage-0 / runtime diagnostics (every 60s)
+        if ((uint32_t)(nowMs - lastDiagMs) >= 60000UL) {
+            lastDiagMs = nowMs;
+            size_t qDepth = 0;
+            uint32_t ov = 0, rej = 0, ret = 0, okTs = 0, oldAge = 0;
+            if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                qDepth = g_cloudQueue.size();
+                ov     = g_cloudQueue.overwrittenCount();
+                rej    = g_cloudQueue.rejectedCount();
+                ret    = g_cloudQueue.retryCount();
+                okTs   = g_cloudQueue.lastOkTs();
+                oldAge = g_cloudQueue.oldestAgeSec(nowMs);
+                xSemaphoreGive(g_cloudMutex);
+            }
+            Serial.printf(
+                "[CLOUD][DIAG] heap=%u min_heap=%u max_blk=%u stk_hwm=%u q=%u/%u old=%lus ov=%lu rej=%lu ret=%lu ok_ts=%lu\n",
+                (unsigned)ESP.getFreeHeap(),
+                (unsigned)ESP.getMinFreeHeap(),
+                (unsigned)ESP.getMaxAllocHeap(),
+                (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                (unsigned)qDepth,
+                (unsigned)CLOUD_QUEUE_CAP,
+                (unsigned long)oldAge,
+                (unsigned long)ov,
+                (unsigned long)rej,
+                (unsigned long)ret,
+                (unsigned long)okTs);
+        }
+
+        const bool inBackoff = (nextRetryMs != 0 && (int32_t)(nowMs - nextRetryMs) < 0);
+        if (!wifiOk || inBackoff || CLOUD_INGEST_TOKEN[0] == '\0' || CLOUD_ROOT_CA_PEM[0] == '\0') {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        // Peek ready batch under short critical section
+        ps_cloud::CloudEnvPoint batch[ps_cloud::MAX_BATCH_POINTS];
+        size_t batchCount = 0;
+        size_t totalDepth = 0;
+        if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            totalDepth = g_cloudQueue.size();
+            const bool due = (lastUploadMs == 0) ||
+                             ((uint32_t)(nowMs - lastUploadMs) >= CLOUD_UPLOAD_INTERVAL_MS) ||
+                             (totalDepth >= batchLimit);
+            if (due && totalDepth > 0) {
+                batchCount = g_cloudQueue.peekReadyBatch(batch, batchLimit);
+            }
+            xSemaphoreGive(g_cloudMutex);
+        }
+
+        if (batchCount == 0) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        // Serialize JSON outside mutex lock
+        int off = snprintf(jsonBuf, sizeof(jsonBuf),
+                           "{\"device_id\":\"%s\",\"points\":[", CLOUD_DEVICE_ID);
+        uint32_t batchSeqs[ps_cloud::MAX_BATCH_POINTS];
+        for (size_t i = 0; i < batchCount && off > 0 && (size_t)off < sizeof(jsonBuf) - 128; i++) {
+            const ps_cloud::CloudEnvPoint& p = batch[i];
+            batchSeqs[i] = p.seq;
+            off += snprintf(
+                jsonBuf + off,
+                sizeof(jsonBuf) - (size_t)off,
+                "%s{\"seq\":%lu,\"ts\":%lu,\"pm25\":%u,\"pm10\":%u,\"co2\":%u,"
+                "\"temp_x10\":%d,\"humi_x10\":%u,\"st\":%u,\"est\":%u}",
+                (i == 0) ? "" : ",",
+                (unsigned long)p.seq,
+                (unsigned long)p.ts,
+                (unsigned)p.pm25,
+                (unsigned)p.pm10,
+                (unsigned)p.co2,
+                (int)p.temp_x10,
+                (unsigned)p.humi_x10,
+                (unsigned)p.status_mask,
+                (unsigned)(p.flags & ps_cloud::FLAG_TS_ESTIMATED));
+        }
+        off += snprintf(jsonBuf + off, sizeof(jsonBuf) - (size_t)off, "]}");
+
+        // HTTPS POST with strict Root CA verification (NEVER setInsecure!)
+        WiFiClientSecure tlsClient;
+        tlsClient.setCACert(CLOUD_ROOT_CA_PEM);
+        tlsClient.setTimeout(8);
+
+        HTTPClient http;
+        char url[192];
+        snprintf(url, sizeof(url), "https://%s:%u%s",
+                 CLOUD_HOST, (unsigned)CLOUD_PORT, CLOUD_BATCH_PATH);
+
+        int httpCode = -1;
+        String respBody;
+        if (http.begin(tlsClient, url)) {
+            http.setTimeout(8000);
+            http.addHeader("Content-Type", "application/json");
+            String auth = String("Bearer ") + CLOUD_INGEST_TOKEN;
+            http.addHeader("Authorization", auth);
+            httpCode = http.POST((uint8_t*)jsonBuf, (size_t)off);
+            if (httpCode > 0) {
+                respBody = http.getString();
+            }
+            http.end();
+        }
+
+        if (httpCode == 200) {
+            ps_cloud::BatchAckResult ack;
+            if (ps_cloud::parseBatchAckJson(respBody.c_str(), ack)) {
+                size_t popped = 0;
+                size_t remain = 0;
+                if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    popped = g_cloudQueue.applyServerAck(batchSeqs, batchCount, ack);
+                    remain = g_cloudQueue.size();
+                    xSemaphoreGive(g_cloudMutex);
+                }
+                if (popped > 0) {
+                    lastUploadMs = millis();
+                    backoffMs    = 0;
+                    nextRetryMs  = 0;
+                    batchLimit   = ps_cloud::MAX_BATCH_POINTS;
+                    // Drain backlog continuously while yielding to UART bridge task
+                    vTaskDelay(pdMS_TO_TICKS(remain > 0 ? 50 : 500));
+                    continue;
+                }
+            }
+            // Malformed or incomplete ack -> treat as retryable
+            if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                g_cloudQueue.noteRetry();
+                xSemaphoreGive(g_cloudMutex);
+            }
+            backoffMs   = (backoffMs == 0) ? 10000UL : (backoffMs < 120000UL ? backoffMs * 2UL : 120000UL);
+            nextRetryMs = millis() + backoffMs;
+            Serial.printf("[CLOUD] Invalid ack payload, retry in %lu ms\n", (unsigned long)backoffMs);
+        } else if (httpCode == 413 && batchLimit > 1) {
+            batchLimit = (batchLimit / 2 > 0) ? (batchLimit / 2) : 1;
+            Serial.printf("[CLOUD] HTTP 413 payload too large -> split batchLimit=%u\n", (unsigned)batchLimit);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        } else if (httpCode == 401 || httpCode == 403) {
+            if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                g_cloudQueue.noteRetry();
+                xSemaphoreGive(g_cloudMutex);
+            }
+            backoffMs   = 300000UL; // 5 min long backoff on credential error
+            nextRetryMs = millis() + backoffMs;
+            Serial.printf("[CLOUD] Auth error HTTP %d! Backing off 5 min.\n", httpCode);
+        } else {
+            if (g_cloudMutex && xSemaphoreTake(g_cloudMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                g_cloudQueue.noteRetry();
+                xSemaphoreGive(g_cloudMutex);
+            }
+            if (backoffMs == 0) backoffMs = 10000UL;
+            else if (backoffMs == 10000UL) backoffMs = 30000UL;
+            else if (backoffMs == 30000UL) backoffMs = 60000UL;
+            else backoffMs = 120000UL;
+            nextRetryMs = millis() + backoffMs;
+            Serial.printf("[CLOUD] Upload failed code=%d, retry in %lu ms\n",
+                          httpCode, (unsigned long)backoffMs);
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+#else
+inline void feedCloudEnvByte(uint8_t /*b*/, uint32_t /*nowMs*/) {}
+#endif
+
+// 向 STM32 上报独立 Wi-Fi 状态帧（0x0D，4B 负载）；
+// 正常在串口下行静默空隙发送，但若连续下行超过 4 s（强制帧边界保活）则立即插入，防止 STM32 10 s 桥存活超时（v1.3 P1-3 / CR19）
 void maybeSendBridgeWifiStatus(uint32_t nowMs, bool clientConnected, bool hasPendingNetData) {
-    bool wifiOk = (WiFi.status() == WL_CONNECTED);
-    bool changed = (!g_bridgeStatusSent || wifiOk != g_lastSentWifiOk);
+    constexpr uint32_t BRIDGE_STATUS_FORCE_MS = 4000UL;
+    bool wifiOk   = (WiFi.status() == WL_CONNECTED);
+    bool changed  = (!g_bridgeStatusSent || wifiOk != g_lastSentWifiOk);
     bool periodic = (g_bridgeStatusSent && (uint32_t)(nowMs - g_lastBridgeTxMs) >= BRIDGE_STATUS_MS);
+    bool forced   = (g_bridgeStatusSent && (uint32_t)(nowMs - g_lastBridgeTxMs) >= BRIDGE_STATUS_FORCE_MS);
     if (!changed && !periodic) {
         return;
     }
-    if (clientConnected) {
+    if (clientConnected && !forced) {
         if (hasPendingNetData) return;
         if ((uint32_t)(nowMs - g_lastClientRxMs) < BRIDGE_QUIET_GAP_MS) return;
     }
@@ -336,8 +597,10 @@ void drainStmUartToDiscard() {
     while (StmUart.available() > 0) {
         int ch = StmUart.read();
         if (ch < 0) break;
+        const uint8_t b = (uint8_t)ch;
         size_t dummy = 0;
-        g_uplinkFilter.feed((uint8_t)ch, nullptr, 0, dummy, now);
+        g_uplinkFilter.feed(b, nullptr, 0, dummy, now);
+        feedCloudEnvByte(b, now);
     }
 }
 
@@ -605,6 +868,14 @@ void setup() {
 
     loadWifiCredentials();
     connectWifiIfNeeded(millis());
+
+#if CLOUD_SYNC_ENABLE
+    g_cloudMutex = xSemaphoreCreateMutex();
+    xTaskCreate(cloudUploadTask, "cloud_uplink", 8192, nullptr, 1, nullptr);
+    Serial.printf("[CLOUD] Enabled: https://%s:%u%s (cap=%u, interval=%lums)\n",
+                  CLOUD_HOST, (unsigned)CLOUD_PORT, CLOUD_BATCH_PATH,
+                  (unsigned)CLOUD_QUEUE_CAP, (unsigned long)CLOUD_UPLOAD_INTERVAL_MS);
+#endif
 }
 
 void loop() {
@@ -719,6 +990,8 @@ void loop() {
             g_sessionRxBytes += (uint32_t)got;
             writeChunkToStmUart(buf, got);
         }
+        // 连续下行时也在块边界检查是否到达 4 s 强制保活阈值，防止 STM32 桥存活超时
+        maybeSendBridgeWifiStatus(now, true, true);
     } else {
         maybeSendBridgeWifiStatus(now, true, false);
     }
@@ -732,6 +1005,7 @@ void loop() {
         size_t fwdLen = 0;
         for (size_t i = 0; i < got; i++) {
             g_uplinkFilter.feed(buf[i], fwd, sizeof(fwd), fwdLen, now);
+            feedCloudEnvByte(buf[i], now);
         }
         if (fwdLen > 0) {
             size_t written = g_client.write(fwd, fwdLen);

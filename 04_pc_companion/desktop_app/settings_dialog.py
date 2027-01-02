@@ -32,6 +32,7 @@ from serial.tools import list_ports
 
 import app_config as app_config_mod
 from app_config import AppConfig, validate_serial_port_text
+from cloud_credentials import load_cloud_read_token, save_cloud_read_token
 from env_store import default_app_data_dir, default_db_path
 
 AUTO_PROBE_LABEL = "自动探测"
@@ -107,7 +108,7 @@ class SettingsDialog(QDialog):
         form.setSpacing(10)
 
         self._mode_combo = QComboBox()
-        self._mode_combo.addItem("Wi-Fi 无线串口桥", "wifi")
+        self._mode_combo.addItem("Wi-Fi 无线串口桥（仅 PC 监控推送与控音）", "wifi")
         self._mode_combo.addItem("有线串口 (USB / CH340)", "serial")
         self._mode_combo.setCurrentIndex(0 if self._config.mode == "wifi" else 1)
         self._mode_combo.currentIndexChanged.connect(self._update_field_visibility)
@@ -157,6 +158,39 @@ class SettingsDialog(QDialog):
         tls_form.addRow("客户端私钥：", key_row)
 
         root.addWidget(self._tls_group)
+
+        # 云端环境数据增量同步分组（GCP 后端 · 桌面端唯一环境数据来源，READ_TOKEN 经 DPAPI 单独加密存储）
+        self._cloud_group = QGroupBox("云端环境数据同步 (GCP · 唯一环境数据源)")
+        cloud_form = QFormLayout(self._cloud_group)
+        cloud_form.setSpacing(8)
+
+        self._cloud_enable_chk = QCheckBox("已启用云端同步（已移除 Wi-Fi 环境数据拉取）")
+        self._cloud_enable_chk.setChecked(True)
+        self._cloud_enable_chk.setEnabled(False)
+        cloud_form.addRow("", self._cloud_enable_chk)
+
+        self._cloud_url_edit = QLineEdit(self._config.cloud_base_url)
+        self._cloud_url_edit.setPlaceholderText("例如 https://8.235.86.75")
+        cloud_form.addRow("云端地址：", self._cloud_url_edit)
+
+        self._cloud_dev_edit = QLineEdit(self._config.cloud_device_id)
+        self._cloud_dev_edit.setPlaceholderText("例如 pocket-seasons-01")
+        cloud_form.addRow("设备 ID：", self._cloud_dev_edit)
+
+        self._cloud_ca_edit, cloud_ca_row = self._make_file_picker(
+            self._config.cloud_ca_file, "选择云端 Root CA 证书 (*.crt *.pem)"
+        )
+        cloud_form.addRow("云端 Root CA：", cloud_ca_row)
+
+        self._cloud_token_edit = QLineEdit()
+        self._cloud_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        has_saved_token = bool(load_cloud_read_token())
+        self._cloud_token_edit.setPlaceholderText(
+            "已通过 Windows DPAPI 加密保存（留空保持不变）" if has_saved_token else "填入云端 READ_TOKEN（加密保存）"
+        )
+        cloud_form.addRow("只读令牌：", self._cloud_token_edit)
+
+        root.addWidget(self._cloud_group)
 
         # 通用偏好
         pref_form = QFormLayout()
@@ -237,6 +271,12 @@ class SettingsDialog(QDialog):
         self._cert_edit.setEnabled(is_mtls)
         self._key_edit.setEnabled(is_mtls)
 
+        cloud_on = self._cloud_enable_chk.isChecked()
+        self._cloud_url_edit.setEnabled(cloud_on)
+        self._cloud_dev_edit.setEnabled(cloud_on)
+        self._cloud_ca_edit.setEnabled(cloud_on)
+        self._cloud_token_edit.setEnabled(cloud_on)
+
     def _extract_port_draft(self) -> str:
         """仅当当前编辑文本与所选项显示文本完全一致时取 itemData，否则按手填串口解析。"""
         txt = self._port_combo.currentText().strip()
@@ -287,6 +327,18 @@ class SettingsDialog(QDialog):
         candidate.tcp_address = self._tcp_edit.text().strip()
         candidate.city = self._city_edit.text().strip()
         candidate.minimize_to_tray_on_close = bool(self._close_behavior_combo.currentData())
+        candidate.cloud_sync_enabled = True
+        candidate.cloud_base_url = self._cloud_url_edit.text().strip().rstrip("/")
+        candidate.cloud_device_id = self._cloud_dev_edit.text().strip() or "pocket-seasons-01"
+        candidate.cloud_ca_file = self._cloud_ca_edit.text().strip()
+
+        if candidate.cloud_sync_enabled:
+            if not candidate.cloud_base_url.startswith(("https://", "http://")):
+                self._show_error("启用云端同步时，云端地址必须以 https:// 或 http:// 开头")
+                return
+            if candidate.cloud_ca_file and not Path(candidate.cloud_ca_file).is_file():
+                self._show_error(f"云端 Root CA 文件不存在：{candidate.cloud_ca_file}")
+                return
 
         # 处理串口字段（无论当前模式，均正确解析手填值；仅在串口模式或非空时校验）
         raw_port = self._extract_port_draft()
@@ -360,6 +412,15 @@ class SettingsDialog(QDialog):
                 self.last_warning = warn
                 self._lbl_error.setText(warn)
                 self._lbl_error.show()
+
+        # 若用户新填了只读令牌，使用 Windows DPAPI 单独加密保存（绝不写入 config.json）
+        new_cloud_token = self._cloud_token_edit.text().strip()
+        if new_cloud_token:
+            try:
+                save_cloud_read_token(new_cloud_token)
+            except Exception as exc:
+                self._show_error(f"加密保存云端只读令牌失败：{exc}")
+                return
 
         self._config = candidate
         self.accept()

@@ -37,6 +37,15 @@ desktop.ini
 .env
 *.key
 *.pem
+*.htpasswd
 04_pc_companion/certs/
 03_firmware/esp32c3_wifi_bridge/include/bridge_config.h
 03_firmware/esp32c3_wifi_bridge/include/bridge_certs.h
+
+# ===== 云端后端本地数据与备份 =====
+05_cloud_backend/.env
+05_cloud_backend/data/
+05_cloud_backend/backups/
+*.db
+*.db-wal
+*.db-shm

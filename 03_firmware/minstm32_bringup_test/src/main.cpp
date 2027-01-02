@@ -20,6 +20,7 @@
 #include "lcd_driver.h"
 #include "pms5003_driver.h"
 #include "protocol_cdc.h"
+#include "bridge_telemetry_router.h"
 #include "rtc_clock.h"
 #include "scd40_driver.h"
 #include "touch_xpt2046.h"
@@ -97,9 +98,7 @@ static ps_proto::FrameParser  g_uartParser;
 static ps_proto::SessionState g_session;
 static uint8_t g_txSeq = 0;
 static Stream* g_activePort = nullptr;
-static bool     g_wifiConnected    = false;
-static uint32_t g_lastWifiStatusMs = 0;
-constexpr uint32_t WIFI_STATUS_TIMEOUT_MS = 6000UL;
+static ps_bridge::BridgeStatusTracker g_bridgeStatus;
 
 // 睡眠模式状态（无操作 15 分钟自动降亮度至 1%，仅支持触摸或 WK_UP 唤醒）
 constexpr uint32_t SLEEP_IDLE_TIMEOUT_MS = 15UL * 60UL * 1000UL;
@@ -263,7 +262,9 @@ static void sendIrPulses(Stream& port) {
     ps_proto::sendFrame(port, ps_proto::CMD_IR_PULSES, g_txSeq++, buf, (uint16_t)(1 + cnt * 2));
 }
 
-static void sendCurrentEnvTelemetry(Stream& port) {
+static void sendCurrentEnvTelemetryTo(bool sendUsb, bool sendUart) {
+    if (!sendUsb && !sendUart) return;
+    // 同一采样快照：USB 与 Serial1 同时在线时保证两端内容严格一致（v1.3 §3.2）
     const env_core::EnvSnapshot& snap = g_scd40.core().snapshot();
     uint32_t nowMs = millis();
     uint8_t status = 0;
@@ -274,22 +275,26 @@ static void sendCurrentEnvTelemetry(Stream& port) {
     if (co2Ok) status |= ps_proto::ENV_STATUS_CO2_VALID;
     if (trhOk) status |= ps_proto::ENV_STATUS_TRH_VALID;
     if (snap.demoMode) status |= ps_proto::ENV_STATUS_DEMO;
-    ps_proto::sendEnvTelemetry(
-        port,
-        g_txSeq,
-        status,
-        pmOk  ? snap.pm25Ug  : 0U,
-        pmOk  ? snap.pm10Ug  : 0U,
-        co2Ok ? snap.co2Ppm  : 0U,
-        trhOk ? snap.tempX10 : 0,
-        trhOk ? snap.humiX10 : 0U);
+    const uint16_t pm25Val = pmOk  ? snap.pm25Ug  : 0U;
+    const uint16_t pm10Val = pmOk  ? snap.pm10Ug  : 0U;
+    const uint16_t co2Val  = co2Ok ? snap.co2Ppm  : 0U;
+    const int16_t  tempVal = trhOk ? snap.tempX10 : 0;
+    const uint16_t humiVal = trhOk ? snap.humiX10 : 0U;
+    if (sendUsb) {
+        ps_proto::sendEnvTelemetry(
+            Serial, g_txSeq, status, pm25Val, pm10Val, co2Val, tempVal, humiVal);
+    }
+    if (sendUart) {
+        ps_proto::sendEnvTelemetry(
+            Serial1, g_txSeq, status, pm25Val, pm10Val, co2Val, tempVal, humiVal);
+    }
 }
 
 static void syncTopStatusIcons() {
     // App 图标绑定桌面伴侣会话 g_app.online；
-    // Wi-Fi 图标仅绑定 ESP32-C3 上报的独立 Wi-Fi 连接态 g_wifiConnected（与桌面 App 是否在线解耦）；
+    // Wi-Fi 图标仅绑定 ESP32-C3 上报的独立 Wi-Fi 连接态（与桌面 App 是否在线解耦）；
     // 电池图标预留（STATUS_BATTERY_RESERVED）。
-    statusIconsSet(g_app.online, g_wifiConnected, STATUS_BATTERY_RESERVED, false);
+    statusIconsSet(g_app.online, g_bridgeStatus.wifiConnected(), STATUS_BATTERY_RESERVED, false);
 }
 
 static void markRemotePagesDirty() {
@@ -301,12 +306,9 @@ static void markRemotePagesDirty() {
 }
 
 static void handleIncomingFrame(const ps_proto::Frame& f, Stream& srcPort, ps_proto::PortId portId, uint32_t now) {
-    // ESP32-C3 无线桥状态帧（0x0D）：仅更新 Wi-Fi 连接态，严禁建立或刷新 PC 桌面伴侣会话
-    if (f.cmd == ps_proto::CMD_BRIDGE_STATUS && f.ver == ps_proto::PROTO_VER && f.len >= 2) {
-        if (f.payload[0] == 1u) {
-            g_wifiConnected    = (f.payload[1] != 0u);
-            g_lastWifiStatusMs = now;
-        }
+    // ESP32-C3 无线桥状态帧（0x0D）：严验 PORT_UART + 4B 载荷，更新桥存活与 Wi-Fi 态，严禁建立或刷新 PC 会话
+    if (f.cmd == ps_proto::CMD_BRIDGE_STATUS) {
+        g_bridgeStatus.onBridgeStatusFrame(portId, f, now);
         return;
     }
 
@@ -935,17 +937,29 @@ void loop() {
         g_uartParser.reset();
         markRemotePagesDirty();
     }
-    if (g_wifiConnected && ((uint32_t)(now - g_lastWifiStatusMs) > WIFI_STATUS_TIMEOUT_MS)) {
-        g_wifiConnected = false;
-    }
+    g_bridgeStatus.checkTimeout(now);
     syncTopStatusIcons();
 
-    // 2.5 在线时每 5 秒上报 1 帧 0x83 CMD_ENV_TELEMETRY 与 0x88 CMD_MCU_STATUS（离线不积压，重连后立即首报）
+    // 2.5a 每 5 秒按双门禁路由发送 0x83 CMD_ENV_TELEMETRY（脱离 PC 时桥存活即向 Serial1 发送，USB+桥同在线用同快照双发）
     static bool     s_envTxInitialized = false;
     static uint32_t s_lastEnvTxMs      = 0;
-    if (g_app.online && g_activePort != nullptr) {
+    const ps_bridge::EnvTelemetryRoute envRoute = ps_bridge::computeEnvTelemetryRoute(
+        g_app.online, g_session.activePort(), g_bridgeStatus.bridgeAlive());
+    if (envRoute.any()) {
         if (!s_envTxInitialized || (uint32_t)(now - s_lastEnvTxMs) >= 5000UL) {
-            sendCurrentEnvTelemetry(*g_activePort);
+            sendCurrentEnvTelemetryTo(envRoute.sendUsb, envRoute.sendUart);
+            s_lastEnvTxMs      = now;
+            s_envTxInitialized = true;
+        }
+    } else {
+        s_envTxInitialized = false;
+    }
+
+    // 2.5b 0x88 CMD_MCU_STATUS 继续严格受 PC 在线会话门禁控制（不随桥存活离线发送）
+    static bool     s_mcuStatInitialized = false;
+    static uint32_t s_lastMcuStatMs      = 0;
+    if (g_app.online && g_activePort != nullptr) {
+        if (!s_mcuStatInitialized || (uint32_t)(now - s_lastMcuStatMs) >= 5000UL) {
             uint8_t rtcFlags = static_cast<uint8_t>(rtcClockSource()) |
                                (rtcClockIsSynced() ? 0x80u : 0x00u);
             ps_proto::sendMcuStatus(
@@ -959,11 +973,11 @@ void loop() {
                 g_envBacklog.hotCount(),
                 g_envBacklog.coldCount(),
                 now / 1000UL);
-            s_lastEnvTxMs      = now;
-            s_envTxInitialized = true;
+            s_lastMcuStatMs      = now;
+            s_mcuStatInitialized = true;
         }
     } else {
-        s_envTxInitialized = false;
+        s_mcuStatInitialized = false;
     }
 
     // 3. 绿灯每 60 秒闪烁 10ms 代表程序运行（夜间降亮度）；红灯(DS0)平时常灭，收到红外时亮 25ms

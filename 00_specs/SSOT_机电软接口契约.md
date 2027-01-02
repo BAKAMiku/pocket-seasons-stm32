@@ -106,10 +106,10 @@
 | `0x0A` | PC → 设备 | `CMD_MARKETS_1Y` | ✅ 已实现 | 6 标的近 1 年年线金融行情（结构同 `0x09`，`1 + N×29 B`） |
 | `0x0B` | PC → 设备 | `CMD_GET_DIAG` | ✅ 已实现 | 按需查询设备诊断（`0..1 B` topic：`2` 返回 `0x85` 红外脉宽、`3` 返回 `0x86` 板载 RTC 诊断、其余返回 `0x84` 红外状态；仅原路回复，不接管/延长会话） |
 | `0x0C` | PC → 设备 | `CMD_ENV_SYNC` | ✅ 已实现 | 8 B 小端停等补传控制（`<BBBBHH`：`ver=1`、`op`=`0:BEGIN/1:PULL/2:ACK/3:ABORT`、`tier`=`0:HOT/1:COLD`、`flags`、`session_id`、`batch_id_or_seq`） |
-| `0x0D` | C3 → STM32 | `CMD_BRIDGE_STATUS` | 本地已实现 | 4 B，版本、Wi-Fi 连接态、RSSI、标志。只更新无线状态，不建立或延长 PC 会话 |
+| `0x0D` | C3 → STM32 | `CMD_BRIDGE_STATUS` | 本地已实现 | 固定 4 B（`ver=1`、`wifiOk∈{0,1}`、`rssi`、`flags`），仅接受来自 `PORT_UART` 的合法帧；同时刷新桥存活态（`g_bridgeAlive`，超时 10 s）与无线状态，严禁建立或延长 PC 会话 |
 | `0x81` | 设备 → PC | `CMD_DEV_EVENT` | ✅ 已实现 | `uint8 event_type` + `uint8 mode`（媒体页按键/红外控音等，离线时停发） |
 | `0x82` | 设备 → PC | `CMD_DEV_INFO` | ✅ 已实现 | 严格 8 B：`fw_major/minor/patch/proto_ver` + `width/height`（握手回报，PC 端握手门禁必验） |
-| `0x83` | 设备 → PC | `CMD_ENV_TELEMETRY` | ✅ 已实现 | 固定 12 B 小端（`<BBHHHhH`）：`ver(1B)=1`、`status(1B)`（`bit0=PM`、`bit1=CO₂`、`bit2=温湿度`、`bit3=DEMO`）、`pm25`、`pm10`、`co2`、`temp_x10(int16)`、`humi_x10`；在线时每 5 s 上报，无效通道填 0，PC 端按有效位存 `NULL` 留缺口 |
+| `0x83` | 设备 → PC / 无线桥 | `CMD_ENV_TELEMETRY` | ✅ 已实现 | 固定 12 B 小端（`<BBHHHhH`）：`ver(1B)=1`、`status(1B)`（`bit0=PM`、`bit1=CO₂`、`bit2=温湿度`、`bit3=DEMO`）、`pm25`、`pm10`、`co2`、`temp_x10(int16)`、`humi_x10`；每 5 s 按双门禁路由发送（桥存活即发 `Serial1`，USB 与桥同在线时用同快照双发，均离线停发），无效通道填 0，接收端按有效位存 `NULL` 留缺口 |
 | `0x84` | 设备 → PC | `CMD_IR_DIAG` | ✅ 已实现 | 50 B 小端红外接收状态、计数、错误与最近帧诊断快照 |
 | `0x85` | 设备 → PC | `CMD_IR_PULSES` | ✅ 已实现 | `1 + N×2 B`（`N ≤ 96`），最近捕获的原始红外低/高电平脉宽抓包 |
 | `0x86` | 设备 → PC | `CMD_RTC_DIAG` | ✅ 已实现 | 24 B 小端板载 RTC 诊断快照（时钟源 `LSE/LSI`、`ready/synced/dtValid`、`BKP DR1/DR2`、`BDCR`、`RTC->CNT` 及解码日期时间） |

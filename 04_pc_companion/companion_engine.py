@@ -703,9 +703,11 @@ class CompanionEngine:
                         last_market_1y_push = 0.0
                         last_resync_ms = handshake_ts
                         sys_push = SysPushSession()
-                        # 仅对支持离线补传的 FW (>= 2.9.6) 发起补传；旧固件自动跳过，不产生多余重试
+                        # 桌面端已移除 Wi-Fi 环境数据拉取与 0x0C/0x87 补传（仅保留云端同步）；
+                        # 仅保留有线串口调试模式下的设备环境帧处理，Wi-Fi 模式下彻底禁止环境数据拉取
+                        allow_env_pull = (cfg.mode != "wifi")
                         fw_tuple = (dev_info.fw_major, dev_info.fw_minor, dev_info.fw_patch)
-                        if fw_tuple >= (2, 9, 6):
+                        if allow_env_pull and fw_tuple >= (2, 9, 6):
                             backfill.start_sync(handshake_ts + 0.25)
 
                         while not self._stop_evt.is_set() and not self._reconnect_evt.is_set():
@@ -744,7 +746,10 @@ class CompanionEngine:
                                                 last_weather_push = 0.0
                                                 last_market_push = 0.0
                                                 last_market_1y_push = 0.0
-                                                if (info.fw_major, info.fw_minor, info.fw_patch) >= (2, 9, 6):
+                                                if (
+                                                    allow_env_pull
+                                                    and (info.fw_major, info.fw_minor, info.fw_patch) >= (2, 9, 6)
+                                                ):
                                                     aborted = backfill.restart_sync(
                                                         now_rs + 0.25,
                                                         reason="device_reset",
@@ -772,16 +777,17 @@ class CompanionEngine:
                                                 vol_changed = True
                                                 self._emit_log(f"[KEY1] VOL+ -> {v}% (muted={m})")
                                     elif frame.cmd == Cmd.ENV_TELEMETRY:
-                                        env = parse_env_telemetry(frame.payload)
-                                        if env is not None:
-                                            ts_now = int(time.time())
-                                            # 实时显示与持久化写入解耦：即使写队列满或数据库失败也不阻塞/中断通信
-                                            if self._on_env is not None:
-                                                try:
-                                                    self._on_env(env, ts_now)
-                                                except Exception:
-                                                    pass
-                                            self._storage_worker.enqueue_live(env, ts_now)
+                                        # Wi-Fi 模式下彻底忽略设备侧 0x83 环境数据拉取，仅由云端同步
+                                        if allow_env_pull:
+                                            env = parse_env_telemetry(frame.payload)
+                                            if env is not None:
+                                                ts_now = int(time.time())
+                                                if self._on_env is not None:
+                                                    try:
+                                                        self._on_env(env, ts_now)
+                                                    except Exception:
+                                                        pass
+                                                self._storage_worker.enqueue_live(env, ts_now)
                                     elif frame.cmd == Cmd.MCU_STATUS:
                                         mst = parse_mcu_status(frame.payload)
                                         if mst is not None and self._on_mcu_status is not None:
@@ -790,37 +796,39 @@ class CompanionEngine:
                                             except Exception:
                                                 pass
                                     elif frame.cmd == Cmd.ENV_BACKLOG:
-                                        bresp = parse_env_backlog(frame.payload)
-                                        if bresp is not None:
-                                            summary = backfill.on_response(bresp, now_mono=self._clock())
-                                            pending_commit = backfill.take_pending_commit()
-                                            if pending_commit is not None:
-                                                self._storage_worker.enqueue_backfill(active_conn_gen, pending_commit)
-                                            if summary is not None:
-                                                self._emit_log(
-                                                    f"[SYNC] ok={summary.ok} +{summary.inserted} dup={summary.duplicates} "
-                                                    f"skip={summary.skipped} ovw={summary.overwritten_batches} {summary.error}"
-                                                )
-                                                if self._on_backfill is not None:
-                                                    try:
-                                                        self._on_backfill(summary)
-                                                    except Exception:
-                                                        pass
+                                        if allow_env_pull:
+                                            bresp = parse_env_backlog(frame.payload)
+                                            if bresp is not None:
+                                                summary = backfill.on_response(bresp, now_mono=self._clock())
+                                                pending_commit = backfill.take_pending_commit()
+                                                if pending_commit is not None:
+                                                    self._storage_worker.enqueue_backfill(active_conn_gen, pending_commit)
+                                                if summary is not None:
+                                                    self._emit_log(
+                                                        f"[SYNC] ok={summary.ok} +{summary.inserted} dup={summary.duplicates} "
+                                                        f"skip={summary.skipped} ovw={summary.overwritten_batches} {summary.error}"
+                                                    )
+                                                    if self._on_backfill is not None:
+                                                        try:
+                                                            self._on_backfill(summary)
+                                                        except Exception:
+                                                            pass
 
                             # 1.2 再次检查已完成的补传异步提交
-                            self._drain_backfill_commits(backfill, active_conn_gen)
+                            if allow_env_pull:
+                                self._drain_backfill_commits(backfill, active_conn_gen)
 
-                            # 1.5 非阻塞驱动停等离线补传发送（0x0C CMD_ENV_SYNC）
-                            bf_frame, seq, bf_done = backfill.poll_tx(seq, now_mono=t_loop)
-                            if bf_frame is not None:
-                                link.write(bf_frame)
-                            if bf_done is not None:
-                                self._emit_log(f"[SYNC] 结束: ok={bf_done.ok} +{bf_done.inserted} {bf_done.error}")
-                                if self._on_backfill is not None:
-                                    try:
-                                        self._on_backfill(bf_done)
-                                    except Exception:
-                                        pass
+                                # 1.5 非阻塞驱动停等离线补传发送（0x0C CMD_ENV_SYNC）
+                                bf_frame, seq, bf_done = backfill.poll_tx(seq, now_mono=t_loop)
+                                if bf_frame is not None:
+                                    link.write(bf_frame)
+                                if bf_done is not None:
+                                    self._emit_log(f"[SYNC] 结束: ok={bf_done.ok} +{bf_done.inserted} {bf_done.error}")
+                                    if self._on_backfill is not None:
+                                        try:
+                                            self._on_backfill(bf_done)
+                                        except Exception:
+                                            pass
 
                             # 1.8 非阻塞错峰发送待发 Top5 进程榜单（0x07，在 0x05 后 ~12ms）
                             seq, _ = sys_push.poll_pending_top5(link, seq, self._clock())

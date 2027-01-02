@@ -23,6 +23,8 @@ from companion_engine import ConnectionSnapshot, StorageStatusSnapshot
 from protocol import EnvTelemetry, McuStatus
 
 DEFAULT_STALE_SEC = 15.0
+CLOUD_NORMAL_MAX_AGE_SEC = 120.0
+CLOUD_DELAYED_MAX_AGE_SEC = 300.0
 
 
 def parse_fw_version(fw_str: str) -> Optional[Tuple[int, int, int]]:
@@ -254,14 +256,22 @@ class DisplayStateModel:
         self,
         clock: Callable[[], float] = time.monotonic,
         stale_sec: float = DEFAULT_STALE_SEC,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._clock = clock
+        self._wall_clock = wall_clock
         self._stale_sec = float(stale_sec)
 
         self.conn = ConnectionSnapshot()
         self.storage = StorageStatusSnapshot()
         self.last_backfill: Optional[BackfillSummary] = None
         self.last_backfill_ts: Optional[float] = None
+
+        # 云端模式状态（v1.3 §6.2 / P0-4 / CR10）
+        self._cloud_mode_enabled: bool = False
+        self._cloud_sync_ok: bool = False
+        self._cloud_last_error: str = ""
+        self._cloud_latest_sample_ts: Optional[int] = None
 
         # 环境遥测 (0x83)
         self._env_value: Optional[dict] = None
@@ -334,14 +344,73 @@ class DisplayStateModel:
         self.last_backfill = summary
         self.last_backfill_ts = time.time() if wall_ts is None else float(wall_ts)
 
+    def set_cloud_mode(self, enabled: bool) -> None:
+        self._cloud_mode_enabled = bool(enabled)
+
+    def on_cloud_sync_update(
+        self,
+        *,
+        ok: bool,
+        last_error: str = "",
+        latest_sample: Optional[dict] = None,
+    ) -> None:
+        """
+        更新云同步状态与云端最新样本（v1.3 §6.2 / CR10）：
+        - 旧补传批次绝不刷新实时采样年龄，也绝不覆盖较新的局域网实时读数。
+        """
+        self._cloud_sync_ok = bool(ok)
+        self._cloud_last_error = sanitize_diagnostic_text(last_error) if last_error else ""
+        if latest_sample and latest_sample.get("ts") is not None:
+            sample_ts = int(latest_sample["ts"])
+            if self._cloud_latest_sample_ts is None or sample_ts > self._cloud_latest_sample_ts:
+                self._cloud_latest_sample_ts = sample_ts
+            # 仅当无更新的本地/局域网读数时才更新展示值（绝不让旧批次覆盖较新局域网读数）
+            if self._env_wall_ts is None or sample_ts > self._env_wall_ts:
+                self._env_value = {
+                    "co2_ppm": latest_sample.get("co2"),
+                    "temp_c": latest_sample.get("temp_c"),
+                    "humi_rh": latest_sample.get("humi_rh"),
+                    "pm25": latest_sample.get("pm25"),
+                    "pm10": latest_sample.get("pm10"),
+                    "co2_valid": latest_sample.get("co2") is not None,
+                    "trh_valid": (
+                        latest_sample.get("temp_c") is not None
+                        and latest_sample.get("humi_rh") is not None
+                    ),
+                    "pm_valid": (
+                        latest_sample.get("pm25") is not None
+                        or latest_sample.get("pm10") is not None
+                    ),
+                }
+                self._env_wall_ts = sample_ts
+                self._env_is_demo = False
+
     def env_freshness(self) -> ChannelFreshness:
         now_m = self._clock()
+        # 1) 局域网实时最高优先（<= 15s）
         if self.conn.state == "connected":
             if self._env_rx_mono is not None and self._env_conn_gen == self.conn.conn_gen:
                 age = max(0.0, now_m - self._env_rx_mono)
                 if age < self._stale_sec:
                     return ChannelFreshness("live", age, f"{int(age)} 秒前更新")
-                return ChannelFreshness("stale", age, f"环境上报已停 {int(age)} 秒")
+                if not self._cloud_mode_enabled:
+                    return ChannelFreshness("stale", age, f"环境上报已停 {int(age)} 秒")
+
+        # 2) 云端 5 级时效分级（v1.3 §6.2 / P0-4）
+        if self._cloud_mode_enabled:
+            if self._cloud_sync_ok and self._cloud_latest_sample_ts is not None:
+                cloud_age = max(0.0, float(self._wall_clock()) - float(self._cloud_latest_sample_ts))
+                if cloud_age <= CLOUD_NORMAL_MAX_AGE_SEC:
+                    return ChannelFreshness("cloud_normal", cloud_age, f"云端正常 · {int(cloud_age)} 秒前")
+                if cloud_age <= CLOUD_DELAYED_MAX_AGE_SEC:
+                    return ChannelFreshness("cloud_delayed", cloud_age, f"云端延迟 · {int(cloud_age)} 秒前")
+                return ChannelFreshness("sampling_interrupted", cloud_age, f"采样中断 · {int(cloud_age)} 秒无新样本")
+            if self._env_value is not None:
+                err_part = f"（{self._cloud_last_error}）" if self._cloud_last_error else ""
+                return ChannelFreshness("historical", None, f"本地历史{err_part}")
+            return ChannelFreshness("waiting", None, "等待云端同步")
+
+        if self.conn.state == "connected":
             if self._env_value is not None:
                 return ChannelFreshness("historical", None, "等待新连接首帧（显示历史值）")
             return ChannelFreshness("waiting", None, "等待首帧")
@@ -415,7 +484,7 @@ class DisplayStateModel:
 
         co2_rich_txt = ""
         pm_rich_txt = ""
-        if fresh.state == "live":
+        if fresh.state in ("live", "cloud_normal"):
             t_s = format_wall_datetime(self._env_wall_ts, include_date=False)
             if self._env_is_demo:
                 badge, bcol = "DEMO", "#7C3AED"
@@ -444,17 +513,18 @@ class DisplayStateModel:
                         else "<span style='color:#94A3B8;'>--</span>"
                     )
                     pm_rich_txt = f"{p25_html}<span style='color:#94A3B8;'> / </span>{p10_html}"
-                sub_common = save_warn.lstrip(" ·") if save_warn else ""
+                sub_common = fresh.label if fresh.state == "cloud_normal" else (save_warn.lstrip(" ·") if save_warn else "")
             co2_sub = sub_common if co2_valid else f"传感器预热/无效 · {t_s}"
             trh_sub = sub_common if trh_valid else f"无效 · {t_s}"
             pm_sub = sub_common if pm_valid else f"预热/休眠中 · {t_s}"
-        elif fresh.state == "stale":
+        elif fresh.state in ("stale", "cloud_delayed", "sampling_interrupted"):
             dt_s = format_wall_datetime(self._env_wall_ts, include_date=True)
-            badge, bcol = "已过期", "#B45309"
-            pm_badge, pm_bcol = "已过期", "#B45309"
-            air_badge, air_bcol = "已过期", "#B45309"
-            air_tip = f"环境上报已过期（{int(fresh.age_sec or 0)}s）· 最近记录 {dt_s}"
-            co2_sub = f"已过期（{int(fresh.age_sec or 0)}s）· {dt_s}"
+            badge = "云端延迟" if fresh.state == "cloud_delayed" else ("采样中断" if fresh.state == "sampling_interrupted" else "已过期")
+            bcol = "#D97706" if fresh.state == "cloud_delayed" else ("#DC2626" if fresh.state == "sampling_interrupted" else "#B45309")
+            pm_badge, pm_bcol = badge, bcol
+            air_badge, air_bcol = badge, bcol
+            air_tip = f"{badge}（{int(fresh.age_sec or 0)}s）· 最近记录 {dt_s}"
+            co2_sub = f"{badge}（{int(fresh.age_sec or 0)}s）· {dt_s}"
             trh_sub = co2_sub
             pm_sub = co2_sub
         else:

@@ -535,6 +535,15 @@ class MainWindow(QMainWindow):
         else:
             self._chart_dirty = True
 
+    def on_cloud_sync_status(self, status) -> None:
+        """接收云端增量同步状态更新并刷新 5 级时效显示（不覆盖更新的局域网读数）。"""
+        self._display_state.on_cloud_sync_update(
+            ok=bool(status.ok),
+            last_error=str(status.last_error or ""),
+            latest_sample=status.latest_sample,
+        )
+        self.render_display_state()
+
     def _on_tick(self) -> None:
         self.render_display_state()
         if not self.isVisible():
