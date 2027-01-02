@@ -38,7 +38,7 @@ pythonw 04_pc_companion/launch_companion.pyw
 # 1b. 调试模式启动桌面伴侣 App（带控制台输出；加 --minimized 直接进托盘）
 python 04_pc_companion/run_desktop_app.py
 
-# 2. 运行全部单元测试（2026-12-31 基准 44 项，以实际 discover 发现结果为准）
+# 2. 运行全部单元测试（2027-01-02 基准 50 项，以实际 discover 发现结果为准）
 python -B -m unittest discover -s 04_pc_companion -v
 
 # 3. CLI 调试模式（有线串口 / 明文 TCP / mTLS 无线桥）
