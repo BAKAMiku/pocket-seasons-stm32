@@ -11,6 +11,9 @@ constexpr uint8_t  TREND_8H_LEN          = 96;          // 8h @ 5 min/bucket (pu
 constexpr uint32_t TREND_8H_BUCKET_MS    = 300000UL;    // 5 * 60 * 1000 ms
 constexpr uint32_t DEFAULT_PERIOD_MS     = 5000UL;
 constexpr uint32_t LOW_POWER_PERIOD_MS   = 30000UL;
+constexpr uint32_t PM_WARMUP_MS          = 30000UL;     // PMS5003 cold-start / wake stabilization >= 30s
+constexpr uint32_t PM_TIMEOUT_MS         = 15000UL;     // PMS5003 active mode ~1 Hz -> 15s without frame = STALE
+constexpr size_t   PMS5003_FRAME_LEN     = 32;
 constexpr uint8_t  DEFAULT_ALLOWED_MISS  = 3;
 constexpr uint8_t  FAULT_FAIL_THRESHOLD  = 3;
 
@@ -69,6 +72,12 @@ struct Scd40Sample {
     uint16_t humiX10;  // 0.1 %RH (0..1000)
 };
 
+struct Pms5003Sample {
+    uint16_t pm1_0Ug;  // Atmospheric environment PM1.0 (ug/m3)
+    uint16_t pm25Ug;   // Atmospheric environment PM2.5 (ug/m3)
+    uint16_t pm10Ug;   // Atmospheric environment PM10  (ug/m3)
+};
+
 struct ChannelMeta {
     EnvSource source;
     EnvState  state;
@@ -87,6 +96,9 @@ struct BusDiag {
     uint32_t crcErrCount;
     uint32_t zeroCo2Count;
     uint32_t recoverCount;
+    uint32_t pmFrameCount;
+    uint32_t pmCrcErrCount;
+    uint32_t pmRxOverflowCount;
 };
 
 struct EnvSnapshot {
@@ -127,6 +139,31 @@ bool scd40ParseDataReady(const uint8_t raw[3], bool& outReady);
 // Rejects any CRC8 mismatch or CO2 == 0.
 bool scd40ParseMeasurement(const uint8_t raw[9], Scd40Sample& outSample);
 
+// Parse 32-byte Plantower PMS5003 frame (0x42 0x4D, len=28, 16-bit checksum).
+// Extracts atmospheric environment PM1.0 / PM2.5 / PM10 (ug/m3).
+bool pms5003ParseFrame(const uint8_t raw[PMS5003_FRAME_LEN], Pms5003Sample& outSample);
+
+// Byte-stream resynchronizing parser for PMS5003 32-byte frames.
+class Pms5003StreamParser {
+public:
+    enum FeedResult : uint8_t {
+        FEED_NEED_MORE = 0,
+        FEED_FRAME_OK  = 1,
+        FEED_FRAME_ERR = 2,
+    };
+
+    static constexpr uint32_t PARTIAL_TIMEOUT_MS = 500UL;
+
+    Pms5003StreamParser();
+    void reset();
+    FeedResult feedByte(uint8_t byte, uint32_t nowMs, uint8_t outFrame[PMS5003_FRAME_LEN]);
+
+private:
+    uint8_t  buf_[PMS5003_FRAME_LEN];
+    uint8_t  pos_;
+    uint32_t lastByteMs_;
+};
+
 // State name helper (ASCII-only for 5x7 LCD font)
 const char* stateLabel(EnvState st);
 
@@ -141,6 +178,19 @@ public:
     void setPeriodMs(uint32_t periodMs);
     void setBusProbeResult(bool eepromAck, bool scd40Ack);
     void setScd40Sleeping(bool sleeping, uint32_t nowMs);
+
+    // Enable PMS5003 channel and enter mandatory 30 s warmup.
+    void initPm(uint32_t nowMs);
+    // Toggle PMS5003 sleep (clears PM valid state & values; wake triggers 30 s warmup).
+    void setPmSleeping(bool sleeping, uint32_t nowMs);
+    // Feed 32-byte PMS5003 raw frame. Returns true only when published (after warmup).
+    bool ingestPms5003Raw(const uint8_t raw[PMS5003_FRAME_LEN], uint32_t nowMs);
+    // Report malformed/checksum-failed PMS5003 frame.
+    void reportPmFrameError(uint32_t nowMs);
+    // Report UART RX ring overflow on PMS5003 channel.
+    void reportPmRxOverflow();
+    // Remaining warmup seconds (0 if not in ENV_WARMUP).
+    uint8_t pmWarmupRemainSec(uint32_t nowMs) const;
 
     // Feed 9-byte SCD40 raw frame. Never refreshes lastValidMs on bad frames.
     bool ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs);
@@ -189,6 +239,8 @@ private:
     EnvSnapshot snap_;
     BucketAccum acc1h_;
     BucketAccum acc8h_;
+    uint32_t    pmWarmupStartMs_;
+    bool        pmWarmupDone_;
 };
 
 } // namespace env_core

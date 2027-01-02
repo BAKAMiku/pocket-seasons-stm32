@@ -46,6 +46,7 @@ from desktop_app.env_chart import (
     COLOR_HUMI,
     COLOR_MUTED,
     COLOR_PANEL,
+    COLOR_PM25,
     COLOR_TEMP,
     COLOR_TEXT,
     EnvTrendChart,
@@ -57,11 +58,12 @@ from protocol import EnvTelemetry, McuStatus
 
 
 class KpiCard(QFrame):
-    def __init__(self, title: str, accent: str, unit: str = "", parent=None) -> None:
+    def __init__(self, title: str, accent: str, unit: str = "", parent=None, *, val_font_px: int = 26) -> None:
         super().__init__(parent)
         self._accent = accent
         self._unit = unit
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(140)
         self.setStyleSheet(
             f"QFrame {{ background: {COLOR_PANEL}; border: 1px solid {COLOR_BORDER}; border-radius: 10px; }}"
         )
@@ -86,7 +88,7 @@ class KpiCard(QFrame):
         val_row.setSpacing(4)
         self._lbl_val = QLabel("--")
         self._lbl_val.setStyleSheet(
-            f"color: {accent}; font-size: 26px; font-weight: 700; border: none;"
+            f"color: {accent}; font-size: {val_font_px}px; font-weight: 700; border: none;"
         )
         val_row.addWidget(self._lbl_val)
         if unit:
@@ -97,11 +99,25 @@ class KpiCard(QFrame):
         lay.addLayout(val_row)
 
         self._lbl_sub = QLabel("等待设备上报")
+        self._lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_sub.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
         lay.addWidget(self._lbl_sub)
 
-    def set_value(self, text: str, sub: str = "", badge: str = "", badge_color: str = "#334155") -> None:
-        self._lbl_val.setText(text)
+    def set_value(
+        self,
+        text: str,
+        sub: str = "",
+        badge: str = "",
+        badge_color: str = "#334155",
+        *,
+        rich_text: str = "",
+    ) -> None:
+        if rich_text:
+            self._lbl_val.setTextFormat(Qt.TextFormat.RichText)
+            self._lbl_val.setText(rich_text)
+        else:
+            self._lbl_val.setTextFormat(Qt.TextFormat.PlainText)
+            self._lbl_val.setText(text)
         if sub:
             self._lbl_sub.setText(sub)
         if badge:
@@ -214,15 +230,18 @@ class MainWindow(QMainWindow):
         title_box.addWidget(lbl_sub)
         header.addLayout(title_box)
 
-        self._conn_pill = QLabel("● 未连接")
-        self._conn_pill.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._conn_pill.setMinimumWidth(120)
-        self._conn_pill.setFixedHeight(28)
-        self._conn_pill.setStyleSheet(
+        # 合并后的国标综合空气质量徽章（紧邻标题左侧展示）
+        self._air_pill = QLabel("● 空气质量：等待数据")
+        self._air_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._air_pill.setMinimumWidth(100)
+        self._air_pill.setMaximumWidth(230)
+        self._air_pill.setFixedHeight(28)
+        self._air_pill.setStyleSheet(
             f"background: {COLOR_PANEL}; color: {COLOR_MUTED}; border: 1px solid {COLOR_BORDER}; "
             f"border-radius: 13px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
         )
-        header.addWidget(self._conn_pill, 1)
+        header.addWidget(self._air_pill)
+        header.addStretch(1)
 
         self._btn_reconnect = QPushButton("重连")
         self._btn_reconnect.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -236,16 +255,9 @@ class MainWindow(QMainWindow):
         self._btn_details.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._btn_details.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_details.setStyleSheet(self._header_btn_style())
-        self._btn_details.setToolTip("查看连接与补传诊断详情 (Ctrl+D)")
+        self._btn_details.setToolTip("查看 Wi-Fi 连接与补传诊断详情 (Ctrl+D)")
         self._btn_details.clicked.connect(self.open_diagnostics)
         header.addWidget(self._btn_details)
-
-        self._btn_switch = QPushButton("切换模式")
-        self._btn_switch.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._btn_switch.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_switch.setStyleSheet(self._header_btn_style())
-        self._btn_switch.clicked.connect(self.toggle_mode_requested.emit)
-        header.addWidget(self._btn_switch)
 
         self._btn_settings = QPushButton("设置")
         self._btn_settings.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -255,19 +267,33 @@ class MainWindow(QMainWindow):
         self._btn_settings.clicked.connect(self._open_settings)
         header.addWidget(self._btn_settings)
 
+        # Wi-Fi / 连接状态胶囊置于顶栏最右侧（不设悬停提示，连接详情统一通过“详情”按钮查看）
+        self._conn_pill = QLabel("● 未连接")
+        self._conn_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._conn_pill.setMinimumWidth(110)
+        self._conn_pill.setMaximumWidth(220)
+        self._conn_pill.setFixedHeight(28)
+        self._conn_pill.setStyleSheet(
+            f"background: {COLOR_PANEL}; color: {COLOR_MUTED}; border: 1px solid {COLOR_BORDER}; "
+            f"border-radius: 13px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+        )
+        header.addWidget(self._conn_pill)
+
         root.addLayout(header)
 
-        # 2. 响应式 KPI 卡片网格（宽窗 1×4，窄窗 2×2）
+        # 2. 响应式 KPI 卡片网格（宽窗 1×5，窄窗 2 行 3+2）
         self._kpi_grid = QGridLayout()
         self._kpi_grid.setSpacing(10)
 
-        self._card_co2 = KpiCard("室内 CO₂ 浓度", COLOR_CO2, "ppm")
+        self._card_co2 = KpiCard("室内 CO₂ 浓度", COLOR_MUTED, "ppm")
+        self._card_pm = KpiCard("PM2.5 / PM10", COLOR_MUTED, "µg/m³", val_font_px=21)
         self._card_temp = KpiCard("室内温度", COLOR_TEMP, "°C")
         self._card_humi = KpiCard("相对湿度", COLOR_HUMI, "%RH")
 
         # STM32 单片机状态卡片
         self._mcu_card = QFrame()
-        self._mcu_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._mcu_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._mcu_card.setMinimumWidth(170)
         self._mcu_card.setStyleSheet(
             f"QFrame {{ background: {COLOR_PANEL}; border: 1px solid {COLOR_BORDER}; border-radius: 10px; }}"
         )
@@ -289,19 +315,23 @@ class MainWindow(QMainWindow):
         mcu_lay.addLayout(mcu_top)
 
         self._lbl_mcu_res = QLabel("CPU --%  |  RAM --%  |  Flash --%")
+        self._lbl_mcu_res.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_mcu_res.setStyleSheet("color: #A78BFA; font-size: 12px; font-weight: 700; border: none;")
         mcu_lay.addWidget(self._lbl_mcu_res)
         self._lbl_mcu_page = QLabel("页面：--  |  运行：--")
+        self._lbl_mcu_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_mcu_page.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 11px; border: none;")
         mcu_lay.addWidget(self._lbl_mcu_page)
         self._lbl_mcu_buf = QLabel("离线缓存：热 -- / 冷 --")
+        self._lbl_mcu_buf.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_mcu_buf.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
         mcu_lay.addWidget(self._lbl_mcu_buf)
         self._lbl_mcu_sub = QLabel("等待设备上报")
+        self._lbl_mcu_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_mcu_sub.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px; border: none;")
         mcu_lay.addWidget(self._lbl_mcu_sub)
 
-        self._relayout_kpi_cards(wide=True)
+        self._relayout_kpi_cards(wide=False)
         root.addLayout(self._kpi_grid)
 
         # 3. 趋势图
@@ -360,24 +390,26 @@ class MainWindow(QMainWindow):
         if self._kpi_wide_mode == wide:
             return
         self._kpi_wide_mode = wide
-        for w in (self._card_co2, self._card_temp, self._card_humi, self._mcu_card):
+        for w in (self._card_co2, self._card_pm, self._card_temp, self._card_humi, self._mcu_card):
             self._kpi_grid.removeWidget(w)
         if wide:
             self._kpi_grid.addWidget(self._card_co2, 0, 0)
-            self._kpi_grid.addWidget(self._card_temp, 0, 1)
-            self._kpi_grid.addWidget(self._card_humi, 0, 2)
-            self._kpi_grid.addWidget(self._mcu_card, 0, 3)
-            for c in range(4):
+            self._kpi_grid.addWidget(self._card_pm, 0, 1)
+            self._kpi_grid.addWidget(self._card_temp, 0, 2)
+            self._kpi_grid.addWidget(self._card_humi, 0, 3)
+            self._kpi_grid.addWidget(self._mcu_card, 0, 4)
+            for c in range(5):
                 self._kpi_grid.setColumnStretch(c, 1)
         else:
             self._kpi_grid.addWidget(self._card_co2, 0, 0)
-            self._kpi_grid.addWidget(self._card_temp, 0, 1)
+            self._kpi_grid.addWidget(self._card_pm, 0, 1)
+            self._kpi_grid.addWidget(self._card_temp, 0, 2)
             self._kpi_grid.addWidget(self._card_humi, 1, 0)
-            self._kpi_grid.addWidget(self._mcu_card, 1, 1)
-            self._kpi_grid.setColumnStretch(0, 1)
-            self._kpi_grid.setColumnStretch(1, 1)
-            self._kpi_grid.setColumnStretch(2, 0)
+            self._kpi_grid.addWidget(self._mcu_card, 1, 1, 1, 2)
+            for c in range(3):
+                self._kpi_grid.setColumnStretch(c, 1)
             self._kpi_grid.setColumnStretch(3, 0)
+            self._kpi_grid.setColumnStretch(4, 0)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -393,7 +425,6 @@ class MainWindow(QMainWindow):
 
     def update_config_ref(self, cfg: AppConfig) -> None:
         self._config = cfg
-        self._btn_switch.setText("切至串口" if cfg.mode == "wifi" else "切至 Wi-Fi")
 
     def render_display_state(self) -> None:
         """从共享 DisplayStateModel 渲染顶栏、环境卡片、MCU 卡片与底部独立摘要。"""
@@ -426,15 +457,23 @@ class MainWindow(QMainWindow):
             text = f"● 未连接 · {conn.last_error[:24]}" if conn.last_error else f"● {mode_cn} 未连接"
 
         self._conn_pill.setText(text)
-        self._conn_pill.setToolTip(st.format_diagnostics_report())
+        self._conn_pill.setToolTip("")
         self._conn_pill.setStyleSheet(
             f"background: {COLOR_PANEL}; color: {dot_color}; border: 1px solid {border}; "
             f"border-radius: 13px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
         )
-        self._btn_switch.setText("切至串口" if conn.mode == "wifi" else "切至 Wi-Fi")
 
-        # 环境 KPI 卡
-        self._card_co2.set_value(ev.co2_text, ev.co2_sub, ev.co2_badge, ev.co2_badge_color)
+        # 合并后的国标综合空气质量状态（顶部状态栏）
+        self._air_pill.setText(f"● {ev.air_badge}")
+        self._air_pill.setToolTip(ev.air_tooltip)
+        self._air_pill.setStyleSheet(
+            f"background: {COLOR_PANEL}; color: {ev.air_badge_color}; border: 1px solid {ev.air_badge_color}; "
+            f"border-radius: 13px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+        )
+
+        # 环境 KPI 卡（空气质量等级已合并至顶部 _air_pill；CO2 与 PM 数字均按国标分级着色）
+        self._card_co2.set_value(ev.co2_text, ev.co2_sub, rich_text=ev.co2_rich_text)
+        self._card_pm.set_value(ev.pm_text, ev.pm_sub, rich_text=ev.pm_rich_text)
         self._card_temp.set_value(ev.temp_text, ev.temp_sub)
         self._card_humi.set_value(ev.humi_text, ev.humi_sub)
 

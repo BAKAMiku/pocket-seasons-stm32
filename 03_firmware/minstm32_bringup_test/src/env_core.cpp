@@ -61,6 +61,89 @@ bool scd40ParseMeasurement(const uint8_t raw[9], Scd40Sample& outSample) {
     return true;
 }
 
+bool pms5003ParseFrame(const uint8_t raw[PMS5003_FRAME_LEN], Pms5003Sample& outSample) {
+    if (!raw) return false;
+    if (raw[0] != 0x42u || raw[1] != 0x4Du) return false;
+
+    uint16_t frameLen = ((uint16_t)raw[2] << 8) | raw[3];
+    if (frameLen != 28u) return false;
+
+    uint16_t sum = 0;
+    for (size_t i = 0; i < 30; i++) {
+        sum = (uint16_t)(sum + raw[i]);
+    }
+    uint16_t expected = ((uint16_t)raw[30] << 8) | raw[31];
+    if (sum != expected) return false;
+
+    // Atmospheric environment fields (Data 4, 5, 6 in PMS5003 datasheet v2.3)
+    outSample.pm1_0Ug = ((uint16_t)raw[10] << 8) | raw[11];
+    outSample.pm25Ug  = ((uint16_t)raw[12] << 8) | raw[13];
+    outSample.pm10Ug  = ((uint16_t)raw[14] << 8) | raw[15];
+    return true;
+}
+
+Pms5003StreamParser::Pms5003StreamParser()
+    : buf_{}, pos_(0), lastByteMs_(0) {}
+
+void Pms5003StreamParser::reset() {
+    pos_        = 0;
+    lastByteMs_ = 0;
+}
+
+Pms5003StreamParser::FeedResult Pms5003StreamParser::feedByte(
+    uint8_t byte, uint32_t nowMs, uint8_t outFrame[PMS5003_FRAME_LEN]) {
+    if (pos_ > 0 && ((uint32_t)(nowMs - lastByteMs_) > PARTIAL_TIMEOUT_MS)) {
+        pos_ = 0;
+    }
+    lastByteMs_ = nowMs;
+
+    if (pos_ == 0) {
+        if (byte == 0x42u) {
+            buf_[0] = byte;
+            pos_ = 1;
+        }
+        return FEED_NEED_MORE;
+    }
+
+    if (pos_ == 1) {
+        if (byte == 0x4Du) {
+            buf_[1] = byte;
+            pos_ = 2;
+        } else if (byte == 0x42u) {
+            buf_[0] = byte;
+            pos_ = 1;
+        } else {
+            pos_ = 0;
+        }
+        return FEED_NEED_MORE;
+    }
+
+    buf_[pos_++] = byte;
+
+    if (pos_ == 4) {
+        uint16_t frameLen = ((uint16_t)buf_[2] << 8) | buf_[3];
+        if (frameLen != 28u) {
+            pos_ = (byte == 0x42u) ? 1 : 0;
+            if (pos_ == 1) buf_[0] = byte;
+            return FEED_FRAME_ERR;
+        }
+    }
+
+    if (pos_ >= PMS5003_FRAME_LEN) {
+        pos_ = 0;
+        Pms5003Sample check{};
+        if (!pms5003ParseFrame(buf_, check)) {
+            return FEED_FRAME_ERR;
+        }
+        if (outFrame) {
+            memcpy(outFrame, buf_, PMS5003_FRAME_LEN);
+        }
+        return FEED_FRAME_OK;
+    }
+
+    return FEED_NEED_MORE;
+}
+
 const char* stateLabel(EnvState st) {
     switch (st) {
         case ENV_WARMUP:   return "WARM";
@@ -74,7 +157,7 @@ const char* stateLabel(EnvState st) {
 }
 
 EnvCore::EnvCore()
-    : snap_{}, acc1h_{}, acc8h_{} {}
+    : snap_{}, acc1h_{}, acc8h_{}, pmWarmupStartMs_(0), pmWarmupDone_(false) {}
 
 void EnvCore::resetAccum(BucketAccum& acc, uint32_t nowMs) {
     memset(&acc, 0, sizeof(acc));
@@ -99,6 +182,9 @@ void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
 
     snap_.pm.source  = SRC_NONE;
     snap_.pm.state   = ENV_WAIT;
+
+    pmWarmupStartMs_ = nowMs;
+    pmWarmupDone_    = false;
 
     resetAccum(acc1h_, nowMs);
     resetAccum(acc8h_, nowMs);
@@ -131,6 +217,115 @@ void EnvCore::setScd40Sleeping(bool sleeping, uint32_t nowMs) {
             snap_.trH.consecutiveFail = 0;
         }
     }
+}
+
+void EnvCore::initPm(uint32_t nowMs) {
+    snap_.pm25Ug             = 0;
+    snap_.pm10Ug             = 0;
+    snap_.pm.source          = snap_.demoMode ? SRC_DEMO : SRC_PMS5003;
+    snap_.pm.state           = ENV_WARMUP;
+    snap_.pm.consecutiveFail = 0;
+    pmWarmupStartMs_         = nowMs;
+    pmWarmupDone_            = false;
+}
+
+void EnvCore::setPmSleeping(bool sleeping, uint32_t nowMs) {
+    if (sleeping) {
+        snap_.pm.state           = ENV_SLEEPING;
+        snap_.pm.consecutiveFail = 0;
+        snap_.pm25Ug             = 0;
+        snap_.pm10Ug             = 0;
+        pmWarmupDone_            = false;
+    } else if (snap_.pm.state == ENV_SLEEPING) {
+        snap_.pm.source          = snap_.demoMode ? SRC_DEMO : SRC_PMS5003;
+        snap_.pm.state           = ENV_WARMUP;
+        snap_.pm.consecutiveFail = 0;
+        snap_.pm25Ug             = 0;
+        snap_.pm10Ug             = 0;
+        pmWarmupStartMs_         = nowMs;
+        pmWarmupDone_            = false;
+    }
+}
+
+uint8_t EnvCore::pmWarmupRemainSec(uint32_t nowMs) const {
+    if (snap_.pm.state != ENV_WARMUP || pmWarmupDone_) {
+        return 0;
+    }
+    uint32_t elapsed = (uint32_t)(nowMs - pmWarmupStartMs_);
+    if (elapsed >= PM_WARMUP_MS) {
+        return 0;
+    }
+    uint32_t remMs = PM_WARMUP_MS - elapsed;
+    return (uint8_t)((remMs + 999UL) / 1000UL);
+}
+
+void EnvCore::reportPmFrameError(uint32_t nowMs) {
+    (void)nowMs;
+    snap_.diag.pmCrcErrCount++;
+    recordChannelFailure(snap_.pm);
+}
+
+void EnvCore::reportPmRxOverflow() {
+    snap_.diag.pmRxOverflowCount++;
+}
+
+bool EnvCore::ingestPms5003Raw(const uint8_t raw[PMS5003_FRAME_LEN], uint32_t nowMs) {
+    if (snap_.pm.state == ENV_SLEEPING) {
+        return false;
+    }
+
+    Pms5003Sample sample{};
+    if (!pms5003ParseFrame(raw, sample)) {
+        reportPmFrameError(nowMs);
+        return false;
+    }
+
+    snap_.diag.pmFrameCount++;
+    snap_.pm.consecutiveFail = 0;
+    snap_.pm.source          = snap_.demoMode ? SRC_DEMO : SRC_PMS5003;
+
+    // Enforce >= 30 s stabilization after cold start or wake before publishing valid PM values
+    if (!pmWarmupDone_) {
+        if ((uint32_t)(nowMs - pmWarmupStartMs_) < PM_WARMUP_MS) {
+            snap_.pm.state = ENV_WARMUP;
+            return false;
+        }
+        pmWarmupDone_ = true;
+    }
+
+    bool pmGap = snap_.pm.everValid &&
+                 (snap_.pm.state != ENV_OK ||
+                  (uint32_t)(nowMs - snap_.pm.lastValidMs) >= PM_TIMEOUT_MS);
+
+    snap_.pm25Ug         = sample.pm25Ug;
+    snap_.pm10Ug         = sample.pm10Ug;
+    snap_.pm.state       = ENV_OK;
+    snap_.pm.sampleMs    = nowMs;
+    snap_.pm.lastValidMs = nowMs;
+    snap_.pm.everValid   = true;
+
+    auto feedPmAccum = [&](BucketAccum& acc, TrendSlot* ring, uint8_t cap,
+                           uint8_t& head, uint8_t& count, uint32_t bucketMs) {
+        if (!acc.hasAnchor) {
+            acc.startMs   = nowMs;
+            acc.hasAnchor = true;
+        } else {
+            advanceBuckets(acc, ring, cap, head, count, bucketMs, nowMs);
+        }
+        if (acc.pmCnt == 0 && pmGap) {
+            acc.gapBeforeMask |= TREND_GAP_BEFORE_PM;
+        }
+        if (acc.pmCnt < 65000U) {
+            acc.pm25Sum += sample.pm25Ug;
+            acc.pm10Sum += sample.pm10Ug;
+            acc.pmCnt++;
+        }
+    };
+
+    feedPmAccum(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, TREND_1H_BUCKET_MS);
+    feedPmAccum(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, TREND_8H_BUCKET_MS);
+
+    return true;
 }
 
 void EnvCore::recordChannelFailure(ChannelMeta& ch) {
@@ -247,6 +442,14 @@ void EnvCore::tick(uint32_t nowMs) {
     }
     if (snap_.trH.state == ENV_OK && (uint32_t)(nowMs - snap_.trH.lastValidMs) >= limitMs) {
         snap_.trH.state = ENV_STALE;
+    }
+    if (snap_.pm.state == ENV_WARMUP && !pmWarmupDone_ &&
+        (uint32_t)(nowMs - pmWarmupStartMs_) >= PM_WARMUP_MS) {
+        pmWarmupDone_  = true;
+        snap_.pm.state = ENV_WAIT;
+    }
+    if (snap_.pm.state == ENV_OK && (uint32_t)(nowMs - snap_.pm.lastValidMs) >= PM_TIMEOUT_MS) {
+        snap_.pm.state = ENV_STALE;
     }
 
     if (acc1h_.hasAnchor) {
