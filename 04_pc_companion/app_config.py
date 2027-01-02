@@ -120,6 +120,8 @@ class AppConfig:
                 cfg.mode = "wifi"
             if not cfg.tcp_address:
                 cfg.tcp_address = "192.168.31.137:9527"
+            if abs(float(cfg.chart_range_hours) - 6.0) < 1e-3:
+                cfg.chart_range_hours = 8.0
             return cfg
         except Exception:
             return cls()

@@ -239,6 +239,49 @@ class TestDesktopFreshness(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_tray_tooltip_multiline_without_endpoint(self) -> None:
+        clock = FakeClock(200.0)
+        model = DisplayStateModel(clock=clock, stale_sec=15.0)
+        model.on_connection_changed(
+            ConnectionSnapshot(
+                state="connected",
+                mode="wifi",
+                endpoint="tcp://192.168.31.137:9527",
+                fw_version="v2.9.7",
+                conn_gen=1,
+            )
+        )
+        model.on_env_received(
+            EnvTelemetry(
+                ver=1,
+                status=0x07,
+                pm_valid=True,
+                co2_valid=True,
+                trh_valid=True,
+                is_demo=False,
+                pm25=22,
+                pm10=38,
+                co2_ppm=680,
+                temp_c=23.5,
+                humi_rh=48.2,
+            ),
+            1800000200,
+        )
+        tip = model.format_tray_tooltip()
+        self.assertNotIn("tcp://", tip)
+        self.assertNotIn("192.168.31.137", tip)
+        lines = tip.splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "桌面四季 · 已连接 [实时]",
+                "温度：23.5°C",
+                "湿度：48.2%",
+                "CO₂：680 ppm",
+                "PM2.5/PM10：22 / 38 µg/m³",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
