@@ -120,6 +120,10 @@ class KpiCard(QFrame):
             self._lbl_val.setText(text)
         if sub:
             self._lbl_sub.setText(sub)
+            self._lbl_sub.show()
+        else:
+            self._lbl_sub.clear()
+            self._lbl_sub.hide()
         if badge:
             self._lbl_badge.setText(badge)
             self._lbl_badge.setStyleSheet(

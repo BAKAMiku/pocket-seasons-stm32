@@ -265,10 +265,11 @@ static void sendIrPulses(Stream& port) {
 
 static void sendCurrentEnvTelemetry(Stream& port) {
     const env_core::EnvSnapshot& snap = g_scd40.core().snapshot();
+    uint32_t nowMs = millis();
     uint8_t status = 0;
     bool pmOk  = (snap.pm.state == env_core::ENV_OK);
-    bool co2Ok = (snap.co2.state == env_core::ENV_OK);
-    bool trhOk = (snap.trH.state == env_core::ENV_OK);
+    bool co2Ok = (snap.co2.state == env_core::ENV_OK) && g_scd40.core().isCo2PublishReady(nowMs);
+    bool trhOk = (snap.trH.state == env_core::ENV_OK) && g_scd40.core().isTrhPublishReady(nowMs);
     if (pmOk)  status |= ps_proto::ENV_STATUS_PM_VALID;
     if (co2Ok) status |= ps_proto::ENV_STATUS_CO2_VALID;
     if (trhOk) status |= ps_proto::ENV_STATUS_TRH_VALID;
@@ -877,8 +878,8 @@ void loop() {
     }
     {
         const env_core::EnvSnapshot& es = g_scd40.core().snapshot();
-        bool co2Ok = (es.co2.state == env_core::ENV_OK);
-        bool trhOk = (es.trH.state == env_core::ENV_OK);
+        bool co2Ok = (es.co2.state == env_core::ENV_OK) && g_scd40.core().isCo2PublishReady(now);
+        bool trhOk = (es.trH.state == env_core::ENV_OK) && g_scd40.core().isTrhPublishReady(now);
         bool pmOk  = (es.pm.state  == env_core::ENV_OK);
 
         bool co2Fresh = co2Ok && (es.co2.sampleMs != 0) && (es.co2.sampleMs != s_lastCo2SampleMs);

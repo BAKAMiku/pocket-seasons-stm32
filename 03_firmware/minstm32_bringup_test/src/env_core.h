@@ -11,6 +11,8 @@ constexpr uint8_t  TREND_8H_LEN          = 96;          // 8h @ 5 min/bucket (pu
 constexpr uint32_t TREND_8H_BUCKET_MS    = 300000UL;    // 5 * 60 * 1000 ms
 constexpr uint32_t DEFAULT_PERIOD_MS     = 5000UL;
 constexpr uint32_t LOW_POWER_PERIOD_MS   = 30000UL;
+constexpr uint32_t CO2_WARMUP_MS         = 60000UL;     // 1 min post-boot CO2 stabilization (live card visible; trend/0x83/backlog gated)
+constexpr uint32_t TRH_WARMUP_MS         = 180000UL;    // 3 min post-boot TRH stabilization (live card visible; trend/0x83/backlog gated)
 constexpr uint32_t PM_WARMUP_MS          = 30000UL;     // PMS5003 cold-start / wake stabilization >= 30s
 constexpr uint32_t PM_TIMEOUT_MS         = 15000UL;     // PMS5003 active mode ~1 Hz -> 15s without frame = STALE
 constexpr size_t   PMS5003_FRAME_LEN     = 32;
@@ -173,7 +175,9 @@ public:
 
     void init(uint32_t nowMs,
               uint32_t periodMs = DEFAULT_PERIOD_MS,
-              uint8_t allowedMisses = DEFAULT_ALLOWED_MISS);
+              uint8_t allowedMisses = DEFAULT_ALLOWED_MISS,
+              uint32_t trhWarmupMs = TRH_WARMUP_MS,
+              uint32_t co2WarmupMs = CO2_WARMUP_MS);
 
     void setPeriodMs(uint32_t periodMs);
     void setBusProbeResult(bool eepromAck, bool scd40Ack);
@@ -191,6 +195,14 @@ public:
     void reportPmRxOverflow();
     // Remaining warmup seconds (0 if not in ENV_WARMUP).
     uint8_t pmWarmupRemainSec(uint32_t nowMs) const;
+    // True once post-boot 1-min CO2 warmup has elapsed (gates trend, 0x83 telemetry, and backlog).
+    bool isCo2PublishReady(uint32_t nowMs) const;
+    // Remaining CO2 publish warmup seconds (0 once ready).
+    uint16_t co2WarmupRemainSec(uint32_t nowMs) const;
+    // True once post-boot 3-min TRH warmup has elapsed (gates trend, 0x83 telemetry, and backlog).
+    bool isTrhPublishReady(uint32_t nowMs) const;
+    // Remaining TRH publish warmup seconds (0 once ready).
+    uint16_t trhWarmupRemainSec(uint32_t nowMs) const;
 
     // Feed 9-byte SCD40 raw frame. Never refreshes lastValidMs on bad frames.
     bool ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs);
@@ -241,6 +253,14 @@ private:
     BucketAccum acc8h_;
     uint32_t    pmWarmupStartMs_;
     bool        pmWarmupDone_;
+    uint32_t    trhWarmupStartMs_;
+    uint32_t    trhWarmupMs_;
+    bool        trhWarmupDone_;
+    bool        trhTrendEverValid_;
+    uint32_t    co2WarmupStartMs_;
+    uint32_t    co2WarmupMs_;
+    bool        co2WarmupDone_;
+    bool        co2TrendEverValid_;
 };
 
 } // namespace env_core

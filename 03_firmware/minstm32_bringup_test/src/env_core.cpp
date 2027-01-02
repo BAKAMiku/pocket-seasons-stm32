@@ -157,14 +157,30 @@ const char* stateLabel(EnvState st) {
 }
 
 EnvCore::EnvCore()
-    : snap_{}, acc1h_{}, acc8h_{}, pmWarmupStartMs_(0), pmWarmupDone_(false) {}
+    : snap_{},
+      acc1h_{},
+      acc8h_{},
+      pmWarmupStartMs_(0),
+      pmWarmupDone_(false),
+      trhWarmupStartMs_(0),
+      trhWarmupMs_(TRH_WARMUP_MS),
+      trhWarmupDone_(false),
+      trhTrendEverValid_(false),
+      co2WarmupStartMs_(0),
+      co2WarmupMs_(CO2_WARMUP_MS),
+      co2WarmupDone_(false),
+      co2TrendEverValid_(false) {}
 
 void EnvCore::resetAccum(BucketAccum& acc, uint32_t nowMs) {
     memset(&acc, 0, sizeof(acc));
     acc.startMs = nowMs;
 }
 
-void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
+void EnvCore::init(uint32_t nowMs,
+                   uint32_t periodMs,
+                   uint8_t allowedMisses,
+                   uint32_t trhWarmupMs,
+                   uint32_t co2WarmupMs) {
     memset(&snap_, 0, sizeof(snap_));
     snap_.periodMs      = (periodMs > 0UL) ? periodMs : DEFAULT_PERIOD_MS;
     snap_.allowedMisses = (allowedMisses > 0) ? allowedMisses : DEFAULT_ALLOWED_MISS;
@@ -183,8 +199,16 @@ void EnvCore::init(uint32_t nowMs, uint32_t periodMs, uint8_t allowedMisses) {
     snap_.pm.source  = SRC_NONE;
     snap_.pm.state   = ENV_WAIT;
 
-    pmWarmupStartMs_ = nowMs;
-    pmWarmupDone_    = false;
+    pmWarmupStartMs_   = nowMs;
+    pmWarmupDone_      = false;
+    trhWarmupStartMs_  = nowMs;
+    trhWarmupMs_       = trhWarmupMs;
+    trhWarmupDone_     = (trhWarmupMs == 0UL);
+    trhTrendEverValid_ = false;
+    co2WarmupStartMs_  = nowMs;
+    co2WarmupMs_       = co2WarmupMs;
+    co2WarmupDone_     = (co2WarmupMs == 0UL);
+    co2TrendEverValid_ = false;
 
     resetAccum(acc1h_, nowMs);
     resetAccum(acc8h_, nowMs);
@@ -257,6 +281,44 @@ uint8_t EnvCore::pmWarmupRemainSec(uint32_t nowMs) const {
     }
     uint32_t remMs = PM_WARMUP_MS - elapsed;
     return (uint8_t)((remMs + 999UL) / 1000UL);
+}
+
+bool EnvCore::isCo2PublishReady(uint32_t nowMs) const {
+    if (co2WarmupDone_) {
+        return true;
+    }
+    return ((uint32_t)(nowMs - co2WarmupStartMs_) >= co2WarmupMs_);
+}
+
+uint16_t EnvCore::co2WarmupRemainSec(uint32_t nowMs) const {
+    if (co2WarmupDone_) {
+        return 0;
+    }
+    uint32_t elapsed = (uint32_t)(nowMs - co2WarmupStartMs_);
+    if (elapsed >= co2WarmupMs_) {
+        return 0;
+    }
+    uint32_t remMs = co2WarmupMs_ - elapsed;
+    return (uint16_t)((remMs + 999UL) / 1000UL);
+}
+
+bool EnvCore::isTrhPublishReady(uint32_t nowMs) const {
+    if (trhWarmupDone_) {
+        return true;
+    }
+    return ((uint32_t)(nowMs - trhWarmupStartMs_) >= trhWarmupMs_);
+}
+
+uint16_t EnvCore::trhWarmupRemainSec(uint32_t nowMs) const {
+    if (trhWarmupDone_) {
+        return 0;
+    }
+    uint32_t elapsed = (uint32_t)(nowMs - trhWarmupStartMs_);
+    if (elapsed >= trhWarmupMs_) {
+        return 0;
+    }
+    uint32_t remMs = trhWarmupMs_ - elapsed;
+    return (uint16_t)((remMs + 999UL) / 1000UL);
 }
 
 void EnvCore::reportPmFrameError(uint32_t nowMs) {
@@ -365,11 +427,20 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
         return false;
     }
 
+    if (!co2WarmupDone_ && ((uint32_t)(nowMs - co2WarmupStartMs_) >= co2WarmupMs_)) {
+        co2WarmupDone_ = true;
+    }
+    if (!trhWarmupDone_ && ((uint32_t)(nowMs - trhWarmupStartMs_) >= trhWarmupMs_)) {
+        trhWarmupDone_ = true;
+    }
+    const bool co2Published = co2WarmupDone_;
+    const bool trhPublished = trhWarmupDone_;
+
     uint32_t limitMs = timeoutMs();
-    bool co2Gap = snap_.co2.everValid &&
+    bool co2Gap = co2Published && co2TrendEverValid_ &&
                   (snap_.co2.state != ENV_OK ||
                    (uint32_t)(nowMs - snap_.co2.lastValidMs) >= limitMs);
-    bool trhGap = snap_.trH.everValid &&
+    bool trhGap = trhPublished && trhTrendEverValid_ &&
                   (snap_.trH.state != ENV_OK ||
                    (uint32_t)(nowMs - snap_.trH.lastValidMs) >= limitMs);
 
@@ -391,7 +462,8 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
     snap_.trH.consecutiveFail = 0;
     snap_.trH.everValid       = true;
 
-    // Accumulate into 1h (1 min/bucket) and 8h (5 min/bucket) pure-SRAM ring buffers
+    // Accumulate into 1h (1 min/bucket) and 8h (5 min/bucket) pure-SRAM ring buffers.
+    // CO2 is gated for 1 min and TRH is gated for 3 min post-boot while live cards update immediately.
     auto feedAccum = [&](BucketAccum& acc, TrendSlot* ring, uint8_t cap,
                          uint8_t& head, uint8_t& count, uint32_t bucketMs) {
         if (!acc.hasAnchor) {
@@ -400,25 +472,38 @@ bool EnvCore::ingestScd40Raw(const uint8_t raw[9], uint32_t nowMs) {
         } else {
             advanceBuckets(acc, ring, cap, head, count, bucketMs, nowMs);
         }
-        if (acc.co2Cnt == 0 && co2Gap) {
-            acc.gapBeforeMask |= TREND_GAP_BEFORE_CO2;
+        if (co2Published) {
+            if (acc.co2Cnt == 0 && co2Gap) {
+                acc.gapBeforeMask |= TREND_GAP_BEFORE_CO2;
+            }
+            if (acc.co2Cnt < 65000U) {
+                acc.co2Sum += sample.co2Ppm;
+                acc.co2Cnt++;
+            }
         }
-        if (acc.trhCnt == 0 && trhGap) {
-            acc.gapBeforeMask |= TREND_GAP_BEFORE_TRH;
-        }
-        if (acc.co2Cnt < 65000U) {
-            acc.co2Sum += sample.co2Ppm;
-            acc.co2Cnt++;
-        }
-        if (acc.trhCnt < 65000U) {
-            acc.tempSum += sample.tempX10;
-            acc.humiSum += sample.humiX10;
-            acc.trhCnt++;
+        if (trhPublished) {
+            if (acc.trhCnt == 0 && trhGap) {
+                acc.gapBeforeMask |= TREND_GAP_BEFORE_TRH;
+            }
+            if (acc.trhCnt < 65000U) {
+                acc.tempSum += sample.tempX10;
+                acc.humiSum += sample.humiX10;
+                acc.trhCnt++;
+            }
         }
     };
 
-    feedAccum(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, TREND_1H_BUCKET_MS);
-    feedAccum(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, TREND_8H_BUCKET_MS);
+    if (co2Published || trhPublished) {
+        feedAccum(acc1h_, snap_.trend1h, TREND_1H_LEN, snap_.trend1hHead, snap_.trend1hCount, TREND_1H_BUCKET_MS);
+        feedAccum(acc8h_, snap_.trend8h, TREND_8H_LEN, snap_.trend8hHead, snap_.trend8hCount, TREND_8H_BUCKET_MS);
+    }
+
+    if (co2Published) {
+        co2TrendEverValid_ = true;
+    }
+    if (trhPublished) {
+        trhTrendEverValid_ = true;
+    }
 
     return true;
 }
@@ -436,6 +521,13 @@ void EnvCore::reportScd40Recover() {
 
 void EnvCore::tick(uint32_t nowMs) {
     uint32_t limitMs = timeoutMs();
+
+    if (!co2WarmupDone_ && ((uint32_t)(nowMs - co2WarmupStartMs_) >= co2WarmupMs_)) {
+        co2WarmupDone_ = true;
+    }
+    if (!trhWarmupDone_ && ((uint32_t)(nowMs - trhWarmupStartMs_) >= trhWarmupMs_)) {
+        trhWarmupDone_ = true;
+    }
 
     if (snap_.co2.state == ENV_OK && (uint32_t)(nowMs - snap_.co2.lastValidMs) >= limitMs) {
         snap_.co2.state = ENV_STALE;

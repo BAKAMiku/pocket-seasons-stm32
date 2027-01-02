@@ -95,12 +95,15 @@ class TestDesktopFreshness(unittest.TestCase):
                     self.assertEqual(model.env_freshness().state, "historical")
                     self.assertNotIn("空气优", model.get_env_view().co2_badge)
 
-                    # 3. 收到新代次首帧 0x83 -> 恢复实时评价，保留合法 0.0 °C
+                    # 3. 收到新代次首帧 0x83 -> 恢复实时评价，保留合法 0.0 °C，且正常实时态不显示“实时 · ...”副标题
                     win.on_env_received(_make_env(co2=620, temp_c=0.0, humi_rh=50.0), old_ts + 86400)
                     ev_live = model.get_env_view()
                     self.assertEqual(ev_live.freshness.state, "live")
                     self.assertEqual(ev_live.co2_badge, "空气优")
                     self.assertEqual(ev_live.temp_text, "0.0")
+                    self.assertEqual(ev_live.co2_sub, "")
+                    self.assertEqual(ev_live.temp_sub, "")
+                    self.assertEqual(ev_live.humi_sub, "")
                     self.assertIn("[实时]", model.format_tray_tooltip())
 
                     # 4. 推进至 14.9s -> 仍是实时；仅收到 0x88 不延长 0x83 有效期

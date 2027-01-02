@@ -19,7 +19,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from desktop_app.env_chart import EnvTrendChart
+from desktop_app.env_chart import (
+    TRH_SMOOTH_GAP_MAX_SEC,
+    EnvTrendChart,
+    smooth_bridge_short_gaps,
+)
 from env_store import EnvStore, unix_to_local2000
 from protocol import EnvBacklogRecord, EnvSyncTier, EnvTelemetry
 
@@ -261,6 +265,149 @@ class TestApp03AndApp09(unittest.TestCase):
                 self.assertFalse(chart._axis_pm.isVisible())
                 chart._chk_pm25.setChecked(True)
                 self.assertTrue(chart._axis_pm.isVisible())
+            finally:
+                store.close()
+
+    def test_trh_short_gap_smooth_bridge_and_long_gap_preserved(self) -> None:
+        import numpy as np
+
+        base = 1800000000
+        with tempfile.TemporaryDirectory() as td:
+            store = EnvStore(Path(td) / "env.db")
+            try:
+                # 1) 重启前最后两个有效点 (22.0°C, 40.0%)
+                store.insert_telemetry(_make_tel(co2=600, temp_c=22.0, humi_rh=40.0), ts=base)
+                store.insert_telemetry(_make_tel(co2=605, temp_c=22.0, humi_rh=40.0), ts=base + 5)
+
+                # 2) 重启后 3 分钟预热期：CO2 正常上报，温湿度为空 (trh_valid=0)，总温湿度缺口 = 190s <= 300s
+                for off in range(15, 190, 5):
+                    store.insert_telemetry(_make_tel(co2=610, temp_c=None, humi_rh=None), ts=base + off)
+
+                # 3) 3 分钟后温湿度恢复 (24.0°C, 50.0%)
+                store.insert_telemetry(_make_tel(co2=615, temp_c=24.0, humi_rh=50.0), ts=base + 195)
+                store.insert_telemetry(_make_tel(co2=620, temp_c=24.0, humi_rh=50.0), ts=base + 200)
+
+                # 4) 10 分钟长断电（600s > 300s）后再恢复 (26.0°C, 60.0%) -> 必须保持断线
+                store.insert_telemetry(_make_tel(co2=700, temp_c=26.0, humi_rh=60.0), ts=base + 800)
+
+                s24 = store.query_range(base - 60, base + 900, bucket_sec=0)
+                chart = EnvTrendChart(initial_hours=1.0, initial_normalized=False)
+                chart.set_series(s24, window_end_ts=float(base + 900))
+
+                # 验证渲染层：温湿度在 [base+5, base+195] 内已平滑连接且单调无过冲
+                tx, ty = chart._curve_temp.getData()
+                hx, hy = chart._curve_humi.getData()
+                cx, cy = chart._curve_co2.getData()
+
+                short_mask_t = (tx >= base + 5) & (tx <= base + 195)
+                short_ty = ty[short_mask_t]
+                self.assertGreater(short_ty.size, 2)
+                self.assertTrue(np.all(np.isfinite(short_ty)))
+                self.assertAlmostEqual(float(short_ty[0]), 22.0, places=5)
+                self.assertAlmostEqual(float(short_ty[-1]), 24.0, places=5)
+                self.assertTrue(np.all(np.diff(short_ty) >= -1e-9))  # 单调递增无过冲
+                # 中点值应为 23.0°C（余弦 S 曲线对称）
+                mid_val = float(short_ty[short_ty.size // 2])
+                self.assertAlmostEqual(mid_val, 23.0, places=2)
+
+                short_mask_h = (hx >= base + 5) & (hx <= base + 195)
+                self.assertTrue(np.all(np.isfinite(hy[short_mask_h])))
+
+                # 长断电区间 (base+200 .. base+800) 必须保留 NaN 断点
+                long_mask_t = (tx > base + 200) & (tx < base + 800)
+                self.assertTrue(np.any(np.isnan(ty[long_mask_t])))
+                long_mask_h = (hx > base + 200) & (hx < base + 800)
+                self.assertTrue(np.any(np.isnan(hy[long_mask_h])))
+                # CO2 长断电也保留 NaN
+                long_mask_c = (cx > base + 200) & (cx < base + 800)
+                self.assertTrue(np.any(np.isnan(cy[long_mask_c])))
+
+                # 归一化模式下同样平滑连接且长断电不断错
+                chart._on_norm_toggled(True)
+                ntx, nty = chart._curve_temp.getData()
+                nhx, nhy = chart._curve_humi_norm.getData()
+                self.assertTrue(np.all(np.isfinite(nty[(ntx >= base + 5) & (ntx <= base + 195)])))
+                self.assertTrue(np.all(np.isfinite(nhy[(nhx >= base + 5) & (nhx <= base + 195)])))
+                self.assertTrue(np.any(np.isnan(nty[(ntx > base + 200) & (ntx < base + 800)])))
+
+                # 悬停在 3 分钟预热期内：显示真实 CO2，不伪造温湿度读数
+                chart._on_norm_toggled(False)
+                txt_warm = chart.hover_at_timestamp(base + 100, px_to_sec=5.0)
+                self.assertIn("610 ppm", txt_warm)
+                self.assertIn("温度：--", txt_warm)
+                self.assertIn("湿度：--", txt_warm)
+
+                # 底部统计均值严格只算真实 5 个有效点：(22+22+24+24+26)/5 = 23.6°C
+                self.assertIn("温度 22.0~26.0°C (均 23.6)", chart._stats_label.text())
+
+                # 开放尾部（刚重启尚未满 3 分钟，无右端点）不伪造延伸
+                x_tail = np.array([0.0, 5.0, 10.0, 60.0], dtype=float)
+                y_tail = np.array([22.0, 22.5, float("nan"), float("nan")], dtype=float)
+                bx, by = smooth_bridge_short_gaps(x_tail, y_tail, max_gap_sec=TRH_SMOOTH_GAP_MAX_SEC)
+                self.assertEqual(bx.size, x_tail.size)
+                self.assertTrue(np.isnan(by[-1]))
+            finally:
+                store.close()
+
+    def test_co2_and_pm_short_gap_smooth_bridge(self) -> None:
+        import numpy as np
+
+        base = 1800000000
+        with tempfile.TemporaryDirectory() as td:
+            store = EnvStore(Path(td) / "env.db")
+            try:
+                # 重启前：CO2=500, PM2.5=20, PM10=30
+                store.insert_telemetry(
+                    _make_tel(co2=500, temp_c=22.0, humi_rh=45.0, pm25=20, pm10=30), ts=base
+                )
+                # 35s 后 PM 先恢复 (PM2.5=40, PM10=50)，CO2 仍在 1min 预热中
+                store.insert_telemetry(
+                    _make_tel(co2=None, temp_c=None, humi_rh=None, pm25=40, pm10=50), ts=base + 40
+                )
+                # 65s 后 CO2 恢复 (CO2=700)，均在 <= 180s 短缺口内
+                store.insert_telemetry(
+                    _make_tel(co2=700, temp_c=None, humi_rh=None, pm25=40, pm10=50), ts=base + 70
+                )
+                # 10 分钟长断电 (600s > 180s) 后恢复 -> CO2 与 PM 均必须断线
+                store.insert_telemetry(
+                    _make_tel(co2=900, temp_c=23.0, humi_rh=46.0, pm25=60, pm10=70), ts=base + 670
+                )
+
+                s24 = store.query_range(base - 30, base + 700, bucket_sec=0)
+                chart = EnvTrendChart(initial_hours=1.0, initial_normalized=False)
+                chart.set_series(s24, window_end_ts=float(base + 700))
+
+                cx, cy = chart._curve_co2.getData()
+                p25x, p25y = chart._curve_pm25.getData()
+                p10x, p10y = chart._curve_pm10.getData()
+
+                # 短缺口平滑连接：CO2 [base..base+70] 与 PM [base..base+40] 无 NaN 且单调
+                c_short = cy[(cx >= base) & (cx <= base + 70)]
+                self.assertGreater(c_short.size, 2)
+                self.assertTrue(np.all(np.isfinite(c_short)))
+                self.assertAlmostEqual(float(c_short[c_short.size // 2]), 600.0, places=2)
+
+                p25_short = p25y[(p25x >= base) & (p25x <= base + 40)]
+                self.assertGreater(p25_short.size, 2)
+                self.assertTrue(np.all(np.isfinite(p25_short)))
+                self.assertAlmostEqual(float(p25_short[p25_short.size // 2]), 30.0, places=2)
+
+                p10_short = p10y[(p10x >= base) & (p10x <= base + 40)]
+                self.assertGreater(p10_short.size, 2)
+                self.assertTrue(np.all(np.isfinite(p10_short)))
+                self.assertAlmostEqual(float(p10_short[p10_short.size // 2]), 40.0, places=2)
+
+                # 长断电区间 (base+70 .. base+670) 必须保持 NaN 断线
+                self.assertTrue(np.any(np.isnan(cy[(cx > base + 70) & (cx < base + 670)])))
+                self.assertTrue(np.any(np.isnan(p25y[(p25x > base + 70) & (p25x < base + 670)])))
+                self.assertTrue(np.any(np.isnan(p10y[(p10x > base + 70) & (p10x < base + 670)])))
+
+                # 归一化模式下同样平滑连接
+                chart._on_norm_toggled(True)
+                ncx, ncy = chart._curve_co2_norm.getData()
+                np25x, np25y = chart._curve_pm25_norm.getData()
+                self.assertTrue(np.all(np.isfinite(ncy[(ncx >= base) & (ncx <= base + 70)])))
+                self.assertTrue(np.all(np.isfinite(np25y[(np25x >= base) & (np25x <= base + 40)])))
             finally:
                 store.close()
 

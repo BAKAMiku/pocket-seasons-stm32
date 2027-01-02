@@ -39,6 +39,12 @@ COLOR_BORDER = "#334155"
 COLOR_TEXT = "#E2E8F0"
 COLOR_MUTED = "#94A3B8"
 
+# 各通道重启预热短缺口平滑连接上限（覆盖重启耗时 + 各自预热时长；超过该时长仍按断线处理）
+TRH_SMOOTH_GAP_MAX_SEC = 300.0  # 温湿度：3 min 预热 + 重启耗时
+CO2_SMOOTH_GAP_MAX_SEC = 180.0  # CO2：1 min 预热 + 重启耗时
+PM_SMOOTH_GAP_MAX_SEC = 180.0   # PM2.5/PM10：30 s 预热 + 重启耗时
+TRH_SMOOTH_BRIDGE_STEPS = 16
+
 
 class LocalTimeAxisItem(pg.AxisItem):
     """将 Unix 秒时间戳格式化为本地时间的坐标轴。"""
@@ -86,6 +92,69 @@ def _calc_range(vals: List[float], default_lo: float, default_hi: float, min_spa
         hi = mid + 0.5 * min_span
     pad = (hi - lo) * pad_ratio
     return lo - pad, hi + pad
+
+
+def smooth_bridge_short_gaps(
+    x: np.ndarray,
+    y: np.ndarray,
+    max_gap_sec: float = TRH_SMOOTH_GAP_MAX_SEC,
+    num_steps: int = TRH_SMOOTH_BRIDGE_STEPS,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    仅用于图表渲染层：对长度 <= max_gap_sec 的内部 NaN 缺口使用单调余弦 S 曲线平滑连接。
+    - 不修改底层序列/SQLite/CSV/统计值；
+    - 严格保持在两端点值区间 [min(y0, y1), max(y0, y1)] 内，无过冲；
+    - 超过 max_gap_sec 的长断联或首尾开放缺口仍保留 NaN 断线。
+    """
+    if x.size < 2 or y.size != x.size or max_gap_sec <= 0.0:
+        return x, y
+
+    finite_idx = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+    if finite_idx.size < 2:
+        return x, y
+
+    # 快速路径：若不存在需平滑连接的短缺口，直接原样返回
+    has_short_gap = False
+    for k in range(finite_idx.size - 1):
+        a = int(finite_idx[k])
+        b = int(finite_idx[k + 1])
+        if b > a + 1:
+            dt = float(x[b] - x[a])
+            if 0.0 < dt <= max_gap_sec:
+                has_short_gap = True
+                break
+    if not has_short_gap:
+        return x, y
+
+    steps = max(2, int(num_steps))
+    u = np.linspace(0.0, 1.0, steps + 1, dtype=float)[1:-1]
+    w = 0.5 * (1.0 - np.cos(np.pi * u))
+
+    xs: List[np.ndarray] = []
+    ys: List[np.ndarray] = []
+    first = int(finite_idx[0])
+    if first > 0:
+        xs.append(x[:first])
+        ys.append(y[:first])
+
+    for k in range(finite_idx.size - 1):
+        a = int(finite_idx[k])
+        b = int(finite_idx[k + 1])
+        xs.append(x[a : a + 1])
+        ys.append(y[a : a + 1])
+        if b > a + 1:
+            dt = float(x[b] - x[a])
+            if 0.0 < dt <= max_gap_sec:
+                xs.append(x[a] + dt * u)
+                ys.append(y[a] + (y[b] - y[a]) * w)
+            else:
+                xs.append(x[a + 1 : b])
+                ys.append(y[a + 1 : b])
+
+    last = int(finite_idx[-1])
+    xs.append(x[last:])
+    ys.append(y[last:])
+    return np.concatenate(xs), np.concatenate(ys)
 
 
 class EnvTrendChart(QWidget):
@@ -203,18 +272,25 @@ class EnvTrendChart(QWidget):
         self._plot.getViewBox().setMouseEnabled(x=False, y=False)
         self._plot.getViewBox().setMenuEnabled(False)
 
-        # 左轴：温度 (°C) 或 归一化 (%)
+        # 左轴区（温湿度放左侧）：外左 = 湿度 (%RH)，内左 = 温度 (°C) 或 归一化 (%)
         self._axis_temp = self._plot.getAxis("left")
         self._axis_temp.setPen(pg.mkPen(COLOR_TEMP, width=1.2))
         self._axis_temp.setTextPen(pg.mkPen(COLOR_TEMP))
         self._axis_temp.setLabel("温度", units="°C", color=COLOR_TEMP)
 
-        # 右轴 1：湿度 (%RH)
-        self._plot.showAxis("right")
-        self._axis_humi = self._plot.getAxis("right")
+        self._axis_humi = pg.AxisItem("left")
         self._axis_humi.setPen(pg.mkPen(COLOR_HUMI, width=1.2))
         self._axis_humi.setTextPen(pg.mkPen(COLOR_HUMI))
         self._axis_humi.setLabel("湿度", units="%RH", color=COLOR_HUMI)
+
+        self._left_axes_box = pg.GraphicsLayout()
+        self._left_axes_box.setContentsMargins(0, 0, 0, 0)
+        self._left_axes_box.layout.setContentsMargins(0, 0, 0, 0)
+        self._left_axes_box.layout.setHorizontalSpacing(4)
+        self._plot.layout.removeItem(self._axis_temp)
+        self._left_axes_box.addItem(self._axis_humi, row=0, col=0)
+        self._left_axes_box.addItem(self._axis_temp, row=0, col=1)
+        self._plot.layout.addItem(self._left_axes_box, 2, 0)
 
         self._vb_humi = pg.ViewBox()
         self._vb_humi.setMouseEnabled(x=False, y=False)
@@ -225,12 +301,12 @@ class EnvTrendChart(QWidget):
         self._axis_humi.linkToView(self._vb_humi)
         self._vb_humi.setXLink(self._plot)
 
-        # 右轴 2（外右侧）：CO2 (ppm)
-        self._axis_co2 = pg.AxisItem("right")
+        # 右轴 1（内右侧）：CO2 (ppm)
+        self._plot.showAxis("right")
+        self._axis_co2 = self._plot.getAxis("right")
         self._axis_co2.setPen(pg.mkPen(COLOR_CO2, width=1.2))
         self._axis_co2.setTextPen(pg.mkPen(COLOR_CO2))
         self._axis_co2.setLabel("CO₂", units="ppm", color=COLOR_CO2)
-        self._plot.layout.addItem(self._axis_co2, 2, 3)
 
         self._vb_co2 = pg.ViewBox()
         self._vb_co2.setMouseEnabled(x=False, y=False)
@@ -241,12 +317,12 @@ class EnvTrendChart(QWidget):
         self._axis_co2.linkToView(self._vb_co2)
         self._vb_co2.setXLink(self._plot)
 
-        # 右轴 3（最外右侧）：PM2.5 / PM10 共用纵轴 (µg/m³)
+        # 右轴 2（外右侧）：PM2.5 / PM10 共用纵轴 (µg/m³)
         self._axis_pm = pg.AxisItem("right")
         self._axis_pm.setPen(pg.mkPen(COLOR_PM25, width=1.2))
         self._axis_pm.setTextPen(pg.mkPen(COLOR_PM25))
         self._axis_pm.setLabel("PM", units="µg/m³", color=COLOR_PM25)
-        self._plot.layout.addItem(self._axis_pm, 2, 4)
+        self._plot.layout.addItem(self._axis_pm, 2, 3)
 
         self._vb_pm = pg.ViewBox()
         self._vb_pm.setMouseEnabled(x=False, y=False)
@@ -604,11 +680,16 @@ class EnvTrendChart(QWidget):
             c_y, c_lo, c_hi = _normalize_values(s.co2_ppm)
             p25_y, _, _ = _normalize_values(pm25_vals)
             p10_y, _, _ = _normalize_values(pm10_vals)
-            self._curve_temp.setData(x, t_y)
-            self._curve_humi_norm.setData(x, h_y)
-            self._curve_co2_norm.setData(x, c_y)
-            self._curve_pm25_norm.setData(x, p25_y)
-            self._curve_pm10_norm.setData(x, p10_y)
+            t_plot_x, t_plot_y = smooth_bridge_short_gaps(x, t_y, TRH_SMOOTH_GAP_MAX_SEC)
+            h_plot_x, h_plot_y = smooth_bridge_short_gaps(x, h_y, TRH_SMOOTH_GAP_MAX_SEC)
+            c_plot_x, c_plot_y = smooth_bridge_short_gaps(x, c_y, CO2_SMOOTH_GAP_MAX_SEC)
+            p25_plot_x, p25_plot_y = smooth_bridge_short_gaps(x, p25_y, PM_SMOOTH_GAP_MAX_SEC)
+            p10_plot_x, p10_plot_y = smooth_bridge_short_gaps(x, p10_y, PM_SMOOTH_GAP_MAX_SEC)
+            self._curve_temp.setData(t_plot_x, t_plot_y)
+            self._curve_humi_norm.setData(h_plot_x, h_plot_y)
+            self._curve_co2_norm.setData(c_plot_x, c_plot_y)
+            self._curve_pm25_norm.setData(p25_plot_x, p25_plot_y)
+            self._curve_pm10_norm.setData(p10_plot_x, p10_plot_y)
             self._plot.setYRange(-4, 104, padding=0)
         else:
             t_arr = np.array(s.temp_c, dtype=float)
@@ -616,11 +697,16 @@ class EnvTrendChart(QWidget):
             c_arr = np.array(s.co2_ppm, dtype=float)
             p25_arr = np.array(pm25_vals, dtype=float)
             p10_arr = np.array(pm10_vals, dtype=float)
-            self._curve_temp.setData(x, t_arr)
-            self._curve_humi.setData(x, h_arr)
-            self._curve_co2.setData(x, c_arr)
-            self._curve_pm25.setData(x, p25_arr)
-            self._curve_pm10.setData(x, p10_arr)
+            t_plot_x, t_plot_y = smooth_bridge_short_gaps(x, t_arr, TRH_SMOOTH_GAP_MAX_SEC)
+            h_plot_x, h_plot_y = smooth_bridge_short_gaps(x, h_arr, TRH_SMOOTH_GAP_MAX_SEC)
+            c_plot_x, c_plot_y = smooth_bridge_short_gaps(x, c_arr, CO2_SMOOTH_GAP_MAX_SEC)
+            p25_plot_x, p25_plot_y = smooth_bridge_short_gaps(x, p25_arr, PM_SMOOTH_GAP_MAX_SEC)
+            p10_plot_x, p10_plot_y = smooth_bridge_short_gaps(x, p10_arr, PM_SMOOTH_GAP_MAX_SEC)
+            self._curve_temp.setData(t_plot_x, t_plot_y)
+            self._curve_humi.setData(h_plot_x, h_plot_y)
+            self._curve_co2.setData(c_plot_x, c_plot_y)
+            self._curve_pm25.setData(p25_plot_x, p25_plot_y)
+            self._curve_pm10.setData(p10_plot_x, p10_plot_y)
 
             t_lo, t_hi = _calc_range(s.temp_c, 15.0, 32.0, min_span=4.0)
             h_lo, h_hi = _calc_range(s.humi_rh, 20.0, 80.0, min_span=10.0)

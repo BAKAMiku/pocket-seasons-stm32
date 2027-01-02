@@ -444,7 +444,7 @@ class DisplayStateModel:
                         else "<span style='color:#94A3B8;'>--</span>"
                     )
                     pm_rich_txt = f"{p25_html}<span style='color:#94A3B8;'> / </span>{p10_html}"
-                sub_common = f"实时 · {t_s}{save_warn}"
+                sub_common = save_warn.lstrip(" ·") if save_warn else ""
             co2_sub = sub_common if co2_valid else f"传感器预热/无效 · {t_s}"
             trh_sub = sub_common if trh_valid else f"无效 · {t_s}"
             pm_sub = sub_common if pm_valid else f"预热/休眠中 · {t_s}"

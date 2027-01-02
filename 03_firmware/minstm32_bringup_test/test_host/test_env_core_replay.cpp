@@ -142,7 +142,7 @@ static void testDynamicTimeout5sAnd30s() {
 
 static void testFaultRecoveryAndTrendGaps() {
     EnvCore core;
-    core.init(0, 5000UL, 3);
+    core.init(0, 5000UL, 3, 0UL, 0UL);
     core.setBusProbeResult(true, true);
 
     uint8_t f1[9], f2[9];
@@ -202,7 +202,7 @@ static void testSleepModeNoFalseStale() {
 
 static void test1hRingWraparound() {
     EnvCore core;
-    core.init(0, 5000UL, 3);
+    core.init(0, 5000UL, 3, 0UL, 0UL);
 
     uint8_t f[9];
     uint32_t t = 5000UL;
@@ -224,7 +224,7 @@ static void test1hRingWraparound() {
 
 static void test8hBucketAggregationAndWraparound() {
     EnvCore core;
-    core.init(0, 5000UL, 3);
+    core.init(0, 5000UL, 3, 0UL, 0UL);
     EXPECT_EQ(core.getTrend8hCount(), 0);
 
     uint8_t f1[9], f2[9];
@@ -266,7 +266,7 @@ static void test8hBucketAggregationAndWraparound() {
 // and carry TREND_GAP_BEFORE_* so UI breaks the line instead of bridging the gap.
 static void testAdjacentBucketGapBreaksLine() {
     EnvCore core;
-    core.init(0, 5000UL, 3);
+    core.init(0, 5000UL, 3, 0UL, 0UL);
 
     uint8_t f700[9], f900[9];
     makeScd40Frame(700, 0x6667, 0x5EB9, f700);
@@ -294,7 +294,7 @@ static void testAdjacentBucketGapBreaksLine() {
 
     // 1H: adjacent bucket gap (t=1000 -> tick past 15s -> t=61000)
     EnvCore core1h;
-    core1h.init(0, 5000UL, 3);
+    core1h.init(0, 5000UL, 3, 0UL, 0UL);
     EXPECT_TRUE(core1h.ingestScd40Raw(f700, 1000UL));
     for (uint32_t t = 2000UL; t <= 60000UL; t += 1000UL) {
         core1h.tick(t);
@@ -323,8 +323,8 @@ static void testLargeTimeJumpMatchesSteppedTicks() {
     for (uint32_t j : jumps8h) {
         for (uint32_t rem : rems) {
             EnvCore jumpCore, stepCore;
-            jumpCore.init(0, 5000UL, 3);
-            stepCore.init(0, 5000UL, 3);
+            jumpCore.init(0, 5000UL, 3, 0UL, 0UL);
+            stepCore.init(0, 5000UL, 3, 0UL, 0UL);
 
             EXPECT_TRUE(jumpCore.ingestScd40Raw(f800, 1000UL));
             EXPECT_TRUE(stepCore.ingestScd40Raw(f800, 1000UL));
@@ -372,7 +372,7 @@ static void testLargeTimeJumpMatchesSteppedTicks() {
 
     // Same check for 1H cap+1 (61 buckets + remainder)
     EnvCore c1h;
-    c1h.init(0, 5000UL, 3);
+    c1h.init(0, 5000UL, 3, 0UL, 0UL);
     EXPECT_TRUE(c1h.ingestScd40Raw(f800, 1000UL));
     c1h.tick(1000UL + 61UL * TREND_1H_BUCKET_MS + 7777UL);
     EXPECT_EQ(c1h.getTrend1hCount(), TREND_1H_LEN);
@@ -387,7 +387,7 @@ static void testLargeTimeJumpMatchesSteppedTicks() {
 static void test48hWraparoundRegression() {
     EnvCore core;
     uint32_t t0 = 0xFFF00000UL;
-    core.init(t0, 5000UL, 3);
+    core.init(t0, 5000UL, 3, 0UL, 0UL);
 
     uint8_t f[9];
     constexpr uint32_t totalSamples = 48UL * 3600UL / 5UL; // 34,560 samples
@@ -418,7 +418,7 @@ static void test48hWraparoundRegression() {
 // and exact live-vs-archived mean equality.
 static void testNegTempBadSamplesAndArchiveParity() {
     EnvCore core;
-    core.init(0, 5000UL, 3);
+    core.init(0, 5000UL, 3, 0UL, 0UL);
 
     uint8_t neg1[9], neg2[9], badCrc[9], zeroCo2[9];
     // -3.5 C (rawT=15541 -> -35), -3.4 C (rawT=15579 -> -34) -> mean = -34.5 -> rounds to -35
@@ -463,6 +463,97 @@ static void testNegTempBadSamplesAndArchiveParity() {
     EXPECT_EQ(empty8h.validMask, 0);
 }
 
+// Post-boot stabilization gates (CO2: 1 min, TRH: 3 min):
+// - Live snapshot CO2/temp/humi update immediately for P6 numeric cards
+// - isCo2PublishReady() stays false for < 60s; isTrhPublishReady() stays false for < 180s
+// - 1H/8H trend slots exclude CO2 for < 60s and TRH for < 180s
+// - After respective warmups, CO2 & TRH enter 1H/8H trends cleanly (no false gap), and subsequent real faults still set gap flags
+static void testTrhBootWarmup3MinGate() {
+    EnvCore core;
+    const uint32_t t0 = 0xFFFF0000UL; // also tests 32-bit millis() wraparound across 3 min
+    core.init(t0, 5000UL, 3);         // defaults: TRH_WARMUP_MS=180000, CO2_WARMUP_MS=60000
+
+    EXPECT_EQ(CO2_WARMUP_MS, 60000UL);
+    EXPECT_EQ(TRH_WARMUP_MS, 180000UL);
+    EXPECT_TRUE(!core.isCo2PublishReady(t0));
+    EXPECT_EQ(core.co2WarmupRemainSec(t0), 60);
+    EXPECT_TRUE(!core.isTrhPublishReady(t0));
+    EXPECT_EQ(core.trhWarmupRemainSec(t0), 180);
+
+    uint8_t fWarm[9], fReady[9], fAfterGap[9];
+    makeScd40Frame(520, 0x6667, 0x5EB9, fWarm);      // 25.0 C, 37.0 %RH
+    makeScd40Frame(540, 0x6667, 0x5EB9, fReady);     // 25.0 C, 37.0 %RH
+    makeScd40Frame(560, 0x6667, 0x5EB9, fAfterGap);
+
+    // Phase 1 (< 60s): neither CO2 nor TRH enters trend/publish, but live cards update
+    EXPECT_TRUE(core.ingestScd40Raw(fWarm, t0 + 5000UL));
+    EXPECT_TRUE(core.ingestScd40Raw(fWarm, t0 + 55000UL));
+    EXPECT_EQ(core.snapshot().co2.state, ENV_OK);
+    EXPECT_EQ(core.snapshot().co2Ppm, 520);
+    EXPECT_EQ(core.snapshot().trH.state, ENV_OK);
+    EXPECT_EQ(core.snapshot().tempX10, 250);
+    EXPECT_TRUE(!core.isCo2PublishReady(t0 + 55000UL));
+    EXPECT_TRUE(!core.isTrhPublishReady(t0 + 55000UL));
+    EXPECT_EQ(core.getTrend1hCount(), 0);
+    EXPECT_EQ(core.getTrend8hCount(), 0);
+
+    // Phase 2 (60s..179s): CO2 ready, TRH still gated (continuous 5s sampling)
+    EXPECT_TRUE(core.isCo2PublishReady(t0 + CO2_WARMUP_MS));
+    EXPECT_EQ(core.co2WarmupRemainSec(t0 + CO2_WARMUP_MS), 0);
+    for (uint32_t off = 65000UL; off <= 175000UL; off += 5000UL) {
+        uint32_t now = t0 + off;
+        EXPECT_TRUE(core.ingestScd40Raw(fWarm, now));
+        EXPECT_TRUE(core.isCo2PublishReady(now));
+        EXPECT_TRUE(!core.isTrhPublishReady(now));
+    }
+
+    // All 1H/8H slots recorded during 60s..179s must have CO2 only (no false gap), NO TRH
+    uint8_t cnt1h = core.getTrend1hCount();
+    EXPECT_TRUE(cnt1h >= 2);
+    for (uint8_t i = 0; i < cnt1h; i++) {
+        TrendSlot s{};
+        EXPECT_TRUE(core.getTrend1hAt(i, s));
+        EXPECT_TRUE((s.validMask & TREND_VALID_CO2) != 0);
+        EXPECT_TRUE((s.validMask & TREND_GAP_BEFORE_CO2) == 0);
+        EXPECT_TRUE((s.validMask & TREND_VALID_TRH) == 0);
+    }
+    TrendSlot s8{};
+    EXPECT_TRUE(core.getTrend8hAt(0, s8));
+    EXPECT_TRUE((s8.validMask & TREND_VALID_CO2) != 0);
+    EXPECT_TRUE((s8.validMask & TREND_GAP_BEFORE_CO2) == 0);
+    EXPECT_TRUE((s8.validMask & TREND_VALID_TRH) == 0);
+
+    // Phase 3 (>= 180s): TRH gate opens
+    uint32_t tReady = t0 + TRH_WARMUP_MS;
+    EXPECT_TRUE(core.isTrhPublishReady(tReady));
+    EXPECT_EQ(core.trhWarmupRemainSec(tReady), 0);
+
+    EXPECT_TRUE(core.ingestScd40Raw(fReady, tReady + 5000UL));
+    TrendSlot s1Ready{}, s8Ready{};
+    EXPECT_TRUE(core.getTrend1hAt(core.getTrend1hCount() - 1, s1Ready));
+    EXPECT_TRUE((s1Ready.validMask & TREND_VALID_TRH) != 0);
+    EXPECT_TRUE((s1Ready.validMask & TREND_GAP_BEFORE_TRH) == 0);
+    EXPECT_EQ(s1Ready.tempX10, 250);
+    EXPECT_EQ(s1Ready.humiX10, 370);
+
+    EXPECT_TRUE(core.getTrend8hAt(core.getTrend8hCount() - 1, s8Ready));
+    EXPECT_TRUE((s8Ready.validMask & TREND_VALID_TRH) != 0);
+    EXPECT_TRUE((s8Ready.validMask & TREND_GAP_BEFORE_TRH) == 0);
+
+    // After warmups, a real stale outage still produces TREND_GAP_BEFORE_CO2 and TREND_GAP_BEFORE_TRH
+    uint32_t tStale = tReady + 5000UL + TREND_1H_BUCKET_MS;
+    core.tick(tStale);
+    EXPECT_EQ(core.snapshot().co2.state, ENV_STALE);
+    EXPECT_EQ(core.snapshot().trH.state, ENV_STALE);
+    EXPECT_TRUE(core.ingestScd40Raw(fAfterGap, tStale + 5000UL));
+    TrendSlot s1Gap{};
+    EXPECT_TRUE(core.getTrend1hAt(core.getTrend1hCount() - 1, s1Gap));
+    EXPECT_TRUE((s1Gap.validMask & TREND_VALID_CO2) != 0);
+    EXPECT_TRUE((s1Gap.validMask & TREND_GAP_BEFORE_CO2) != 0);
+    EXPECT_TRUE((s1Gap.validMask & TREND_VALID_TRH) != 0);
+    EXPECT_TRUE((s1Gap.validMask & TREND_GAP_BEFORE_TRH) != 0);
+}
+
 int main() {
     testCrc8DatasheetVector();
     testDataReadyParsing();
@@ -476,9 +567,10 @@ int main() {
     testLargeTimeJumpMatchesSteppedTicks();
     test48hWraparoundRegression();
     testNegTempBadSamplesAndArchiveParity();
+    testTrhBootWarmup3MinGate();
 
     if (g_failures == 0) {
-        printf("[PASS] All 12 env_core replay test suites passed!\n");
+        printf("[PASS] All 13 env_core replay test suites passed!\n");
         return 0;
     }
     fprintf(stderr, "[FAIL] %d assertion(s) failed.\n", g_failures);
