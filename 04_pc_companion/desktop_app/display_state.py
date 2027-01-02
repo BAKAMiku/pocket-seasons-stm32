@@ -552,23 +552,29 @@ class DisplayStateModel:
             "stopped": "已停止",
         }.get(self.conn.state, "未知")
         ev = self.get_env_view()
-        head = f"桌面四季 · {state_cn} ({self.conn.endpoint})"
-        if ev.freshness.state == "stale":
-            head += f" · {ev.freshness.label}"
-        lines = [head]
         if self._env_value is not None:
             t_s = f"{ev.temp_text}°C" if ev.temp_text != "--" else "--"
             h_s = f"{ev.humi_text}%" if ev.humi_text != "--" else "--"
             c_s = f"{ev.co2_text} ppm" if ev.co2_text != "--" else "--"
-            pm_s = f" | PM {ev.pm_text} µg/m³" if ev.pm_text != "--" else ""
             tag = "实时" if ev.freshness.state == "live" else ("已过期" if ev.freshness.state == "stale" else "历史值")
             if ev.is_demo and ev.freshness.state == "live":
                 tag = "DEMO"
-            lines.append(f"[{tag}] 温度 {t_s} | 湿度 {h_s} | CO₂ {c_s}{pm_s}")
+            head = f"桌面四季 · {state_cn} [{tag}]"
+            if ev.freshness.state == "stale":
+                head += f" · {ev.freshness.label}"
+            lines = [
+                head,
+                f"温度：{t_s}",
+                f"湿度：{h_s}",
+                f"CO₂：{c_s}",
+            ]
+            if ev.pm_text != "--":
+                lines.append(f"PM2.5/PM10：{ev.pm_text} µg/m³")
             if ev.freshness.state != "live" and self._env_wall_ts is not None:
                 lines.append(f"记录时间：{format_wall_datetime(self._env_wall_ts, include_date=True)}")
         else:
-            lines.append(f"环境读数：{ev.freshness.label}")
+            head = f"桌面四季 · {state_cn}"
+            lines = [head, f"环境读数：{ev.freshness.label}"]
         if not self.storage.healthy:
             lines.append(f"存储告警：未保存 {self.storage.unsaved_count} 条")
         return "\n".join(lines)

@@ -9,12 +9,15 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -28,6 +31,22 @@ from env_store import EnvStore
 from protocol import EnvTelemetry
 
 SINGLETON_SERVER_NAME = "PocketSeasonsCompanion_SingleInstance_v1"
+
+
+def build_restart_command(argv: Optional[list[str]] = None) -> list[str]:
+    """构造重启当前伴侣应用的启动命令，保留原有参数并适配脚本/打包模式。"""
+    args = list(sys.argv if argv is None else argv)
+    extra_args = args[1:]
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *extra_args]
+    script_path: Optional[Path] = None
+    if args:
+        cand = Path(args[0])
+        if cand.is_file():
+            script_path = cand.resolve()
+    if script_path is None:
+        script_path = (Path(__file__).resolve().parent.parent / "launch_companion.pyw").resolve()
+    return [sys.executable, str(script_path), *extra_args]
 
 
 def create_tray_icon(state: str = "disconnected") -> QIcon:
@@ -224,22 +243,11 @@ class PocketSeasonsApp:
 
         menu.addSeparator()
 
-        mode_group = QActionGroup(menu)
-        mode_group.setExclusive(True)
-
         self._act_wifi = QAction(f"Wi-Fi 无线桥 ({self._config.tcp_address})", menu)
         self._act_wifi.setCheckable(True)
         self._act_wifi.setChecked(self._config.mode == "wifi")
         self._act_wifi.triggered.connect(lambda: self._switch_mode("wifi"))
-        mode_group.addAction(self._act_wifi)
         menu.addAction(self._act_wifi)
-
-        self._act_serial = QAction("有线串口 (USB / CH340)", menu)
-        self._act_serial.setCheckable(True)
-        self._act_serial.setChecked(self._config.mode == "serial")
-        self._act_serial.triggered.connect(lambda: self._switch_mode("serial"))
-        mode_group.addAction(self._act_serial)
-        menu.addAction(self._act_serial)
 
         act_reconnect = QAction("立即重连", menu)
         act_reconnect.triggered.connect(self._engine.request_reconnect)
@@ -254,6 +262,10 @@ class PocketSeasonsApp:
         menu.addAction(self._act_autostart)
 
         menu.addSeparator()
+
+        self._act_restart = QAction("重启应用", menu)
+        self._act_restart.triggered.connect(self.restart_app)
+        menu.addAction(self._act_restart)
 
         act_quit = QAction("退出程序", menu)
         act_quit.triggered.connect(self.quit_app)
@@ -336,7 +348,6 @@ class PocketSeasonsApp:
     def _sync_config_to_all(self, *, old_cfg: Optional[AppConfig] = None) -> None:
         self._act_wifi.setText(f"Wi-Fi 无线桥 ({self._config.tcp_address})")
         self._act_wifi.setChecked(self._config.mode == "wifi")
-        self._act_serial.setChecked(self._config.mode == "serial")
         self._act_autostart.setChecked(app_config_mod.is_autostart_enabled())
         self._window.update_config_ref(self._config)
         # 仅当活动链路参数实际变化时才触发重连（APP-05）
@@ -379,6 +390,34 @@ class PocketSeasonsApp:
         if exit_event_loop:
             self._app.quit()
         return self._cleaned_up
+
+    def restart_app(
+        self,
+        *,
+        timeout: float = 3.0,
+        exit_event_loop: bool = True,
+        spawn_fn: Optional[Callable[..., object]] = None,
+    ) -> bool:
+        """先有序释放单实例锁与资源，再拉起新进程并退出当前实例。"""
+        if self._quitting:
+            return False
+        self.quit_app(timeout=timeout, exit_event_loop=False)
+        cmd = build_restart_command()
+        popen_kwargs: dict = {"close_fds": True}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        launcher = spawn_fn or subprocess.Popen
+        ok = True
+        try:
+            launcher(cmd, **popen_kwargs)
+        except Exception:
+            ok = False
+        if exit_event_loop:
+            self._app.quit()
+        return ok
 
     def run(self) -> int:
         return self._app.exec()
