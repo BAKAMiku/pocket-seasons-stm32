@@ -263,13 +263,13 @@
       const timeText = fmtTime(pt.ts, true);
       const headParts = cfg.lines.map((ln) => {
         const valStr = fmtLineVal(pt[ln.key], ln.fixed);
-        return `<span style="color:${ln.color}">${ln.label} ${valStr}${valStr === "--" ? "" : " " + ln.unit}</span>`;
+        return `<span style="color:${ln.color}">${ln.label} ${valStr}</span>`;
       });
       hoverEl.innerHTML = `${timeText} · ${headParts.join(" / ")}`;
 
       const rowsHtml = cfg.lines.map((ln) => {
         const valStr = fmtLineVal(pt[ln.key], ln.fixed);
-        return `<div class="tt-row"><span class="tt-name"><span class="tt-dot" style="background:${ln.color}"></span>${ln.label}</span><span class="tt-val">${valStr}${valStr === "--" ? "" : " " + ln.unit}</span></div>`;
+        return `<div class="tt-row"><span class="tt-name"><span class="tt-dot" style="background:${ln.color}"></span>${ln.label}</span><span class="tt-val">${valStr}</span></div>`;
       }).join("");
       tipEl.innerHTML = `<div class="tt-time">${timeText}${pt.est ? " (估算)" : ""}</div>${rowsHtml}`;
       tipEl.style.display = "block";
